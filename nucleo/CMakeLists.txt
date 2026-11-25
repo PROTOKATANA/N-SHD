@@ -27,6 +27,15 @@ add_library(shd_nucleo STATIC
   "agujero/polvo_cielo.cc"
   "agujero/rayos_kerr.cc"
   "agujero/tono_gpu.cc"
+  "colmena/gota_campo.cc"
+  "colmena/gota_cerca.cc"
+  "colmena/gota_comun.cc"
+  "colmena/gota_deformacion.cc"
+  "colmena/gota_particulas.cc"
+  "colmena/gota_racimo.cc"
+  "colmena/pasada_gota.cc"
+  "colmena/pasada_liquido.cc"
+  "colmena/pasada_racimos.cc"
   "nodos/gota_campo.cc"
   "nodos/gota_canales.cc"
   "nodos/gota_comun.cc"
@@ -36,6 +45,7 @@ add_library(shd_nucleo STATIC
   "nodos/pasada_gota.cc"
   "nodos/pasada_liquido.cc"
   "${SHD_CXX}/agujero/puente.rs.cc"
+  "${SHD_CXX}/colmena/puente.rs.cc"
   "${SHD_CXX}/nodos/puente.rs.cc"
   "${SHD_CXX}/src/cxx.cc"
 )
@@ -43,9 +53,10 @@ target_compile_features(shd_nucleo PUBLIC cxx_std_17)
 target_compile_options(shd_nucleo PRIVATE -Wall -Wextra -Wpedantic "$<$<NOT:$<CONFIG:Debug>>:-O3>")
 target_compile_definitions(shd_nucleo PRIVATE "$<$<NOT:$<CONFIG:Debug>>:NDEBUG>")
 # el código generado no es nuestro: sus avisos no deben parar la compilación
-set_source_files_properties("${SHD_CXX}/agujero/puente.rs.cc" "${SHD_CXX}/nodos/puente.rs.cc" "${SHD_CXX}/src/cxx.cc"
+set_source_files_properties("${SHD_CXX}/agujero/puente.rs.cc" "${SHD_CXX}/colmena/puente.rs.cc" "${SHD_CXX}/nodos/puente.rs.cc" "${SHD_CXX}/src/cxx.cc"
   PROPERTIES GENERATED TRUE COMPILE_OPTIONS "-w")
 target_include_directories(shd_nucleo PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/comun"
   "${CMAKE_CURRENT_SOURCE_DIR}/agujero"
   "${CMAKE_CURRENT_SOURCE_DIR}/nodos")

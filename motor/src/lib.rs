@@ -6,4 +6,5 @@
 //! No sabe nada de Flutter, de Dart ni de `rinf`. La GPU (`nucleo/`, en C++) lee de aquí por cxx.
 
 pub mod agujero;
+pub mod colmena;
 pub mod nodos;

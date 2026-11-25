@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
 /// Una frontera por cada familia de shaders: ninguna ve lo que no usa.
-const PUENTES: [&str; 2] = ["agujero", "nodos"];
+const PUENTES: [&str; 3] = ["agujero", "colmena", "nodos"];
 
 fn main() -> io::Result<()> {
     let _ = cxx_build::bridges(PUENTES.map(|p| format!("src/{p}/puente.rs")));

@@ -66,6 +66,13 @@
 # include "pasada_gota.h"
 
 # include "pasada_liquido.h"
+
+# include "colmena/pasada_gota.h"
+
+# include "colmena/pasada_liquido.h"
+
+# include "colmena/pasada_racimos.h"
+
 # include "pipeline_comun.h"
 
 # include "banco_visor.h"
@@ -99,6 +106,10 @@ struct Raton {
 	bool derecho = false ;
 
 	bool dentro = false ;
+
+	// Mayús, al pulsar el izquierdo
+
+	bool mayus = false ;
 
 	// Toques con el izquierdo, dobles clics y toques con el derecho desde el último fotograma
 
@@ -336,13 +347,23 @@ private:
 
 			case XCB_LEAVE_NOTIFY : raton.dentro = false ; break ;
 
-			case XCB_BUTTON_PRESS : boton(reinterpret_cast<const xcb_button_press_event_t *>(e)->detail , true , raton) ; break ;
+			case XCB_BUTTON_PRESS : {
+
+				const auto * pulsado = reinterpret_cast<const xcb_button_press_event_t *>(e) ;
+
+				if (pulsado->detail == XCB_BUTTON_INDEX_1) { raton.mayus = (pulsado->state & XCB_MOD_MASK_SHIFT) != 0 ; }
+
+				boton(pulsado->detail , true , raton) ;
+
+				break ;
+
+			}
 
 			case XCB_BUTTON_RELEASE : boton(reinterpret_cast<const xcb_button_release_event_t *>(e)->detail , false , raton) ; break ;
 
 			case XCB_KEY_PRESS : {
 
-				// códigos de tecla de X : 10, 11 y 12, el 1, el 2 y el 3; 9 Esc, 24 q
+				// códigos de tecla de X : del 10 al 13, del 1 al 4; 9 Esc, 24 q
 
 				const int k = reinterpret_cast<const xcb_key_press_event_t *>(e)->detail ;
 
@@ -353,6 +374,8 @@ private:
 				if (k == 11) { tecla = 2 ; }
 
 				if (k == 12) { tecla = 3 ; }
+
+				if (k == 13) { tecla = 4 ; }
 				break ;
 
 			}
@@ -984,6 +1007,443 @@ private:
 
 } ;
 
+// La colmena : una gota por nodo con la forma de su racimo de hexágonos, unidas en cadena por los
+// enlaces (nucleo/colmena, una copia de nodos sin el fluido de los canales ni el de la gota). Se ven
+// los hexágonos y el anillo que sigue a cada gota. Arrastrar mueve cualquier racimo, sin salir de la
+// ventana más de lo que se puede aplastar. SHD_COLMENA_CELDAS=<n,n,...>, las celdas de cada nodo, de
+// serie 5,3,10,7,2,4; con SHD_NODOS_GUION, dan vueltas solas y el primero va y viene contra el borde
+// derecho, para medir con SHD_BANCO_GPU. Los racimos se atraen y encajan (union) y no se superponen
+// (choque); cada gota ve a los
+// demás con su forma, sus hexágonos. Con SHD_NODOS_GUION=choque, el ratón lleva un racimo contra otro
+
+class EscenaColmena final : public Escena {
+
+public:
+
+	explicit EscenaColmena(const shd :: Gpu & gpu) : gpu_(gpu) , celdas_(celdas_de_entorno()) , gotas_(static_cast<std :: uint32_t>(celdas_.size())) {
+
+		const char * fps = std :: getenv("SHD_NODOS_FPS") ;
+
+		const auto reloj = [fps]() -> shd :: Reloj { return std :: getenv("AGUJERO_RELOJ") ? shd :: reloj_de_pasos(1.0 / (fps ? std :: atof(fps) : 60.0)) : shd :: reloj_monotono() ; } ;
+
+		std :: vector<std :: unique_ptr<shd :: colmena :: PasadaGota>> todas ;
+
+		std :: vector<const shd :: colmena :: DistanciaGota *> distancias ;
+
+		for (std :: uint32_t k = 0 ; k < gotas_ ; k++) {
+
+			todas.push_back(std :: make_unique<shd :: colmena :: PasadaGota>(reloj() , k)) ;
+
+			distancias.push_back(todas.back().get()) ;
+
+		}
+
+		// el líquido lee de cada gota lo lejos que queda : su anillo la sigue. Va antes que las
+		// gotas, que se pintan encima
+
+		pasadas_.push_back(std :: make_unique<shd :: colmena :: PasadaLiquido>(distancias)) ;
+
+		for (auto & g : todas) { pasadas_.push_back(std :: move(g)) ; }
+
+		if (std :: getenv("SHD_BANCO_GPU")) {
+
+			banco_ = std :: make_unique<BancoVisor>() ;
+
+			for (std :: size_t i = 0 ; i < pasadas_.size() ; i++) {
+
+				const bool gota = i >= 1 && i <= gotas_ ;
+
+				banco_->nombrar(i , gota ? "gota " + std :: to_string(i - 1) : std :: string(pasadas_[i]->nombre())) ;
+
+				pasadas_[i]->medir(banco_.get() , primer_tramo(i)) ;
+
+			}
+
+		}
+
+		const std :: uint32_t colores[] = { 0x89b4faff , 0xf38ba8ff , 0xa6e3a1ff , 0xf9e2afff , 0xcba6f7ff , 0xfab387ff } ;
+
+		for (std :: uint32_t i = 0 ; i < gotas_ ; i++) {
+
+			nodos_.push_back({ 0 , 0 , shd :: colmena :: radio_racimo(celdas_[i]) , colores[i % 6] , celdas_[i] }) ;
+
+			if (i + 1 < gotas_) { aristas_.insert(aristas_.end() , { i , i + 1 }) ; }
+
+		}
+
+	}
+
+	~EscenaColmena() override {
+
+		if (!banco_) { return ; }
+
+		apuntar() ;
+
+		banco_->informar() ;
+
+	}
+
+	bool avanzar(std :: uint32_t ancho , std :: uint32_t alto , const Raton & raton , std :: string & error) override {
+
+		escena_.escala = 1.5f ;
+
+		escena_.factor_radio = 1 ;
+
+		escena_.cuenta_nodos = gotas_ ;
+
+		escena_.ancho = ancho ;
+
+		escena_.alto = alto ;
+
+		cuenta_++ ;
+
+		if ((guion_ && !guion_choque_) || cuenta_ == 1) { colocar(ancho , alto) ; }
+
+		const Raton ahora_raton = guion_choque_ ? raton_choque(ancho , alto) : raton ;
+
+		agarrar(ancho , alto , ahora_raton) ;
+
+		// los racimos que se acercan se atraen y encajan; el agarrado salta de encaje en encaje y se une
+		// al soltarlo, o con Mayús lleva su pieza; después, los
+		// racimos no se superponen. El agarrado no cede
+
+		const double ahora = std :: getenv("AGUJERO_RELOJ") ? static_cast<double>(cuenta_) / 60.0 : ahora_s() ;
+
+		const float dt = antes_ > 0 ? static_cast<float>(ahora - antes_) : 0.0f ;
+
+		antes_ = ahora ;
+
+		union_->unir(escena_ , rust :: Slice<shd :: colmena :: Nodo>(nodos_.data() , nodos_.size()) , static_cast<std :: uint32_t>(agarrado_ + 1) , ahora_raton.mayus , dt) ;
+
+
+		const rust :: Vec<std :: uint32_t> piezas = union_->piezas(static_cast<std :: uint32_t>(nodos_.size())) ;
+
+		// el líquido, con el arrastrado ya en la pieza a la que está encajado
+
+		const rust :: Vec<std :: uint32_t> vistas = union_->piezas_vistas(static_cast<std :: uint32_t>(nodos_.size())) ;
+
+		piezas_.assign(vistas.begin() , vistas.end()) ;
+
+		choque_->separar(escena_ , rust :: Slice<shd :: colmena :: Nodo>(nodos_.data() , nodos_.size()) , static_cast<std :: uint32_t>(agarrado_ + 1) , rust :: Slice<const std :: uint32_t>(piezas.data() , piezas.size())) ;
+
+		if (!uniforme_) {
+
+			BufferDesc desc ;
+
+			desc.Name = "Visor camara colmena" ;
+
+			desc.Size = sizeof(shd :: colmena :: CamaraGpu) ;
+
+			desc.Usage = USAGE_DEFAULT ;
+
+			desc.BindFlags = BIND_UNIFORM_BUFFER ;
+
+			desc.ImmediateContextMask = gpu_.mascara ;
+
+			gpu_.device->CreateBuffer(desc , nullptr , &uniforme_) ;
+
+			if (!uniforme_) { return shd :: gpu_fallo(error , "No se pudo crear el uniform de la cámara") ; }
+
+		}
+
+		fotograma_ = { escena_ , &nodos_ , &aristas_ , uniforme_ , &piezas_ } ;
+
+		camara_ = shd :: colmena :: camara_de(escena_ , ancho , alto) ;
+
+		for (const auto & p : pasadas_) {
+
+			if (!p->preparar(gpu_ , fotograma_ , camara_ , error)) { return false ; }
+
+		}
+
+		gpu_.ctx->UpdateBuffer(uniforme_ , 0 , sizeof(camara_) , &camara_ , RESOURCE_STATE_TRANSITION_MODE_TRANSITION) ;
+
+		if (banco_ && medidos_++) { apuntar() ; }
+
+		for (std :: size_t i = 0 ; i < pasadas_.size() ; i++) {
+
+			shd :: Tramo tramo(banco_.get() , i , shd :: Etapa :: subir , gpu_.device , gpu_.ctx) ;
+
+			pasadas_[i]->subir(gpu_.ctx , fotograma_) ;
+
+		}
+
+		return true ;
+
+	}
+
+	void pintar(std :: uint32_t , std :: uint32_t) override {
+
+		for (std :: size_t i = 0 ; i < pasadas_.size() ; i++) {
+
+			shd :: Tramo tramo(banco_.get() , i , shd :: Etapa :: dibujar , gpu_.device , gpu_.ctx) ;
+
+			pasadas_[i]->dibujar(gpu_.ctx , fotograma_) ;
+
+		}
+
+	}
+
+	const float * fondo() const override { return fondo_ ; }
+
+private:
+
+	// Las celdas de cada nodo, de SHD_COLMENA_CELDAS (de serie, 5,3,10,7,2,4), hasta max_gotas nodos
+
+	static std :: vector<std :: uint32_t> celdas_de_entorno() {
+
+		const char * texto = std :: getenv("SHD_COLMENA_CELDAS") ;
+
+		std :: string resto = texto ? texto : "5,3,10,7,2,4" ;
+
+		std :: vector<std :: uint32_t> lista ;
+
+		while (!resto.empty() && lista.size() < shd :: colmena :: max_gotas()) {
+
+			const std :: size_t coma = resto.find(',') ;
+
+			const int n = std :: atoi(resto.substr(0 , coma).c_str()) ;
+
+			if (n > 0) { lista.push_back(static_cast<std :: uint32_t>(n)) ; }
+
+			resto = coma == std :: string :: npos ? std :: string() : resto.substr(coma + 1) ;
+
+		}
+
+		if (lista.empty()) { lista.push_back(1) ; }
+
+		return lista ;
+
+	}
+
+	// lo que cubre el racimo más grande, para colocarlos sin que se toquen
+
+	float radio_mayor() const {
+
+		float r = 0 ;
+
+		for (const auto & n : nodos_) { r = std :: max(r , n.radio) ; }
+
+		return r ;
+
+	}
+
+	// Lo que la primera se acerca al borde derecho en el guion, en mundo, como el vórtice en el de
+	// los nodos
+
+	static constexpr float sobra_borde = 42 ;
+
+	shd :: Gpu gpu_ ;
+
+	rust :: Box<shd :: colmena :: ChoqueRacimos> choque_ = shd :: colmena :: choque_racimos() ;
+
+	rust :: Box<shd :: colmena :: UnionRacimos> union_ = shd :: colmena :: union_racimos() ;
+
+	double antes_ = 0 ;
+
+	std :: vector<std :: uint32_t> celdas_ ;
+
+	std :: uint32_t gotas_ ;
+
+	std :: vector<std :: unique_ptr<shd :: colmena :: Pasada>> pasadas_ ;
+
+	std :: vector<shd :: colmena :: Nodo> nodos_ ;
+
+	std :: vector<std :: uint32_t> aristas_ ;
+
+	// la pieza de cada racimo : el líquido funde las gotas de una pieza en una burbuja
+
+	std :: vector<std :: uint32_t> piezas_ ;
+
+	shd :: colmena :: Escena escena_{} ;
+
+	RefCntAutoPtr<IBuffer> uniforme_ ;
+
+	shd :: colmena :: Fotograma fotograma_{} ;
+
+	shd :: colmena :: CamaraGpu camara_{} ;
+
+	// El banco (SHD_BANCO_GPU), como en PintorGrafo
+
+	std :: unique_ptr<BancoVisor> banco_ ;
+
+	std :: uint32_t medidos_ = 0 ;
+
+	std :: size_t primer_tramo(std :: size_t pasada) const { return pasadas_.size() + 16 * pasada ; }
+
+	void apuntar() {
+
+		banco_->terminar(gpu_.ctx) ;
+
+		for (std :: size_t i = 0 ; i < pasadas_.size() ; i++) {
+
+			const std :: vector<std :: string> nombres = pasadas_[i]->tramos() ;
+
+			for (std :: size_t k = 0 ; k < nombres.size() ; k++) { banco_->nombrar(primer_tramo(i) + k , std :: to_string(i - 1) + " " + nombres[k]) ; }
+
+		}
+
+		if (medidos_ % 300 == 0) { banco_->informar() ; }
+
+	}
+
+	const bool guion_ = std :: getenv("SHD_NODOS_GUION") != nullptr ;
+
+	// con SHD_NODOS_GUION=choque, quietos, y el ratón lleva deprisa un racimo contra otro, lo aprieta
+	// contra él y lo suelta : para ver el choque entre racimos. SHD_COLMENA_CHOQUE=<a,b>, cuáles (de
+	// serie 1,2 : el segundo contra el tercero)
+
+	const std :: pair<std :: uint32_t , std :: uint32_t> choque_de_ = [] {
+
+		std :: uint32_t a = 1 , b = 2 ;
+
+		if (const char * s = std :: getenv("SHD_COLMENA_CHOQUE")) { std :: sscanf(s , "%u,%u" , &a , &b) ; }
+
+		return std :: make_pair(a , b) ;
+
+	}() ;
+
+	const bool guion_choque_ = guion_ && std :: strcmp(std :: getenv("SHD_NODOS_GUION") , "choque") == 0 ;
+
+	float choque_desde_[2] = { 0 , 0 } ;
+
+	float choque_hasta_[2] = { 0 , 0 } ;
+
+	Raton raton_choque(std :: uint32_t ancho , std :: uint32_t alto) {
+
+		Raton r ;
+
+		r.dentro = true ;
+
+		constexpr std :: uint32_t empieza = 60 , llega = 72 , suelta = 150 ;
+
+		if (cuenta_ < empieza || std :: max(choque_de_.first , choque_de_.second) >= gotas_) { return r ; }
+
+		if (cuenta_ == empieza) {
+
+			choque_desde_[0] = nodos_[choque_de_.first].x ;
+
+			choque_desde_[1] = nodos_[choque_de_.first].y ;
+
+			choque_hasta_[0] = nodos_[choque_de_.second].x ;
+
+			choque_hasta_[1] = nodos_[choque_de_.second].y ;
+
+			r.toques = 1 ;
+
+		}
+
+		const float t = std :: clamp(static_cast<float>(cuenta_ - empieza) / static_cast<float>(llega - empieza) , 0.0f , 1.0f) ;
+
+		const float x = choque_desde_[0] + (choque_hasta_[0] - choque_desde_[0]) * t ;
+
+		const float y = choque_desde_[1] + (choque_hasta_[1] - choque_desde_[1]) * t ;
+
+		r.x = x * escena_.escala + static_cast<float>(ancho) * 0.5f ;
+
+		r.y = y * escena_.escala + static_cast<float>(alto) * 0.5f ;
+
+		r.izquierdo = cuenta_ < suelta ;
+
+		return r ;
+
+	}
+
+	std :: uint32_t cuenta_ = 0 ;
+
+	int agarrado_ = -1 ;
+
+	float agarre_x_ = 0 ;
+
+	float agarre_y_ = 0 ;
+
+	const float fondo_[4] = { 0.07f , 0.07f , 0.1f , 1 } ;
+
+	// En una elipse que cabe en la ventana. Con el guion, girando despacio, meciéndose cada una a
+	// su ritmo, y la primera, a ratos, contra el borde derecho
+
+	void colocar(std :: uint32_t ancho , std :: uint32_t alto) {
+
+		const float t = guion_ ? static_cast<float>(cuenta_) / 60.0f : 0.0f ;
+
+		const float borde_x = static_cast<float>(ancho) * 0.5f / escena_.escala ;
+
+		const float borde_y = static_cast<float>(alto) * 0.5f / escena_.escala ;
+
+		const float radio = radio_mayor() * 1.25f ;
+
+		const float rx = std :: max(borde_x - radio * 1.6f , radio) * 0.8f ;
+
+		const float ry = std :: max(borde_y - radio * 1.6f , radio) * 0.8f ;
+
+		const float mece = guion_ ? 20.0f : 0.0f ;
+
+		for (std :: uint32_t i = 0 ; i < gotas_ ; i++) {
+
+			if (static_cast<int>(i) == agarrado_) { continue ; }
+
+			const float fi = static_cast<float>(i) ;
+
+			const float a = 6.2831853f * fi / static_cast<float>(gotas_) + 0.15f * t ;
+
+			nodos_[i].x = rx * std :: cos(a) + mece * std :: sin(0.9f * t + fi) ;
+
+			nodos_[i].y = ry * std :: sin(a) + mece * std :: cos(1.1f * t + 2 * fi) ;
+
+		}
+
+		if (!guion_) { return ; }
+
+		const float empuje = std :: pow(std :: max(std :: sin(0.8f * t) , 0.0f) , 2.0f) ;
+
+		nodos_[0].x += (borde_x - sobra_borde - nodos_[0].x) * empuje ;
+
+	}
+
+	// Arrastrar mueve la gota, sin salir de la ventana más de lo que se puede aplastar
+
+	void agarrar(std :: uint32_t ancho , std :: uint32_t alto , const Raton & raton) {
+
+		const float x = (raton.x - static_cast<float>(ancho) * 0.5f) / escena_.escala ;
+
+		const float y = (raton.y - static_cast<float>(alto) * 0.5f) / escena_.escala ;
+
+		if (raton.toques && agarrado_ < 0) {
+
+			for (std :: size_t i = 0 ; i < nodos_.size() ; i++) {
+
+				if (std :: hypot(x - nodos_[i].x , y - nodos_[i].y) > nodos_[i].radio) { continue ; }
+
+				agarrado_ = static_cast<int>(i) ;
+
+				agarre_x_ = nodos_[i].x - x ;
+
+				agarre_y_ = nodos_[i].y - y ;
+
+				break ;
+
+			}
+
+		}
+
+		if (agarrado_ < 0) { return ; }
+
+		shd :: colmena :: Nodo & n = nodos_[static_cast<std :: size_t>(agarrado_)] ;
+
+		const float dentro_x = std :: max(static_cast<float>(ancho) * 0.5f / escena_.escala - n.radio * 0.7f , 0.0f) ;
+
+		const float dentro_y = std :: max(static_cast<float>(alto) * 0.5f / escena_.escala - n.radio * 0.7f , 0.0f) ;
+
+		n.x = std :: clamp(x + agarre_x_ , -dentro_x , dentro_x) ;
+
+		n.y = std :: clamp(y + agarre_y_ , -dentro_y , dentro_y) ;
+
+		if (!raton.izquierdo) { agarrado_ = -1 ; }
+
+	}
+
+} ;
+
 // Las pestañas : la demostración de CORTEX (CORTEX_PESTANAS_DEMO) con la física de su grafo
 // (shd::nodos::fisica). Arrastrar un nodo lo deja clavado donde se suelta, y el clic derecho lo
 // devuelve a la física; con SHD_NODOS_GUION, uno se lleva a una esquina, se suelta y luego se libera
@@ -1508,6 +1968,8 @@ std :: unique_ptr<Escena> escena_de(int cual , const shd :: Gpu & gpu , std :: u
 
 	if (cual == 3) { return std :: make_unique<EscenaPestanas>(gpu) ; }
 
+	if (cual == 4) { return std :: make_unique<EscenaColmena>(gpu) ; }
+
 	return std :: make_unique<EscenaAgujero>(gpu , lienzo_ancho , lienzo_alto) ;
 
 }
@@ -1521,6 +1983,9 @@ int main(int argc , char ** argv) {
 	if (argc > 1 && std :: strcmp(argv[1] , "nodos") == 0) { cual = 2 ; }
 
 	if (argc > 1 && std :: strcmp(argv[1] , "pestanas") == 0) { cual = 3 ; }
+
+	if (argc > 1 && std :: strcmp(argv[1] , "colmena") == 0) { cual = 4 ; }
+
 	Ventana ventana ;
 
 	if (!ventana.abrir("N-SHD")) {
@@ -1584,6 +2049,11 @@ int main(int argc , char ** argv) {
 	ci.NumImmediateContexts = 1 ;
 
 	ci.pImmediateContextInfo = &contexto ;
+
+	// el banco abre una consulta de duración por tramo y subpaso : con muchas gotas, las 512 de serie
+	// se agotan y el visor se cae
+
+	ci.QueryPoolSizes[QUERY_TYPE_DURATION] = 4096 ;
 
 	IDeviceContext * crudo = nullptr ;
 

@@ -89,8 +89,13 @@ float gota_nodo(float2 p, uint e) {
 
 float4 main(in Entrada i) : SV_TARGET {
   float2 p = i.Mundo;
-  float d = 1e9;
-  float3 col = float3(0.0, 0.0, 0.0);
+  // Las gotas de los nodos no se funden entre sí : dos nodos cercanos siguen siendo dos gotas, no
+  // una masa (Katana, 2026-11-07). Solo el cuello de un enlace se funde, y solo con sus dos
+  // extremos. Por eso van en dos campos, cada uno con su color, y al final gana el más cercano
+  float dn = 1e9;
+  float de = 1e9;
+  float3 coln = float3(0.0, 0.0, 0.0);
+  float3 cole = float3(0.0, 0.0, 0.0);
   float h;
   uint nn = (uint)cuenta.y;
   // Solo los elementos de la celda del píxel (los demás están más lejos que
@@ -107,9 +112,8 @@ float4 main(in Entrada i) : SV_TARGET {
     uint doble = indices[k >> 3][(k >> 1) & 3u];
     uint e = (k & 1u) != 0u ? (doble >> 16) : (doble & 0xFFFFu);
     if (e < nn) {
-      float r = nodos[e].z;
-      d = smin(gota_nodo(p, e), d, forma.z * r, h);
-      col = lerp(col, colores[e].rgb, h);
+      float g = gota_nodo(p, e);
+      if (g < dn) { dn = g; coln = colores[e].rgb; }
     } else {
       uint q = e - nn;
       uint4 par = aristas[q >> 1];
@@ -119,10 +123,20 @@ float4 main(in Entrada i) : SV_TARGET {
       float2 ab = nodos[b].xy - pa;
       float t = saturate(dot(p - pa, ab) / max(dot(ab, ab), 1e-6));
       float r = min(nodos[a].z, nodos[b].z);
-      d = smin(length(p - pa - ab * t) - forma.y * r, d, forma.z * r, h);
-      col = lerp(col, lerp(colores[a].rgb, colores[b].rgb, t), h);
+      float k = forma.z * r;
+      // el cuello, fundido con la gota de cada extremo; su color, el del tramo, que al fundirse
+      // pasa al del extremo
+      float c = length(p - pa - ab * t) - forma.y * r;
+      float3 colc = lerp(colores[a].rgb, colores[b].rgb, t);
+      c = smin(gota_nodo(p, a), c, k, h);
+      colc = lerp(colc, colores[a].rgb, h);
+      c = smin(gota_nodo(p, b), c, k, h);
+      colc = lerp(colc, colores[b].rgb, h);
+      if (c < de) { de = c; cole = colc; }
     }
   }
+  float d = min(dn, de);
+  float3 col = dn <= de ? coln : cole;
   // un píxel de suavizado en el borde. La distancia se recorta a 4 píxeles
   // antes de derivarla: entre una celda vacía (d = 1e9) y otra con
   // elementos, fwidth(d) se dispararía y dejaría la cobertura al 50% (una
