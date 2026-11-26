@@ -3,6 +3,7 @@
 //!
 //! La rejilla de culling, que decide qué elementos recorre cada píxel, es su propia pieza: `rejilla`.
 
+mod red;
 mod rejilla;
 
 use super::color_rgba;
@@ -67,57 +68,6 @@ fn mayor(a: f32, b: f32) -> f32 {
     if a < b { b } else { a }
 }
 
-/// Un extremo de un puente: un racimo, o el punto medio de varios de una misma pieza.
-#[derive(Clone, Debug, PartialEq)]
-enum Extremo {
-    Nodo(usize),
-    Medio(Vec<usize>),
-}
-
-/// Los puentes que dibuja el líquido: uno por pareja de piezas enlazadas, aunque las unan varios
-/// enlaces. Varios tubos entre dos piezas iban casi paralelos y se fundían a medias, con un agujero
-/// entre ellos; un solo puente queda bien definido (Katana, 2026-11-24). En el lado de una pieza
-/// con varios racimos enlazados, el puente sale del punto medio de ellos: se mueve seguido al
-/// arrastrar, sin saltar de un racimo a otro. Los enlaces dentro de una pieza no se dibujan: sus
-/// racimos ya son una burbuja. En el orden en que aparece cada pareja en `aristas`; `pieza`, la de
-/// cada uno de los `nn` nodos.
-fn puentes(aristas: &[u32], nn: usize, pieza: &[u32]) -> Vec<(Extremo, Extremo)> {
-    // cada pareja: sus piezas y los racimos enlazados de cada lado, sin repetir
-    let mut parejas: Vec<([u32; 2], [Vec<usize>; 2])> = Vec::new();
-    for par in aristas.chunks_exact(2) {
-        let (a, b) = (par[0] as usize, par[1] as usize);
-        if a >= nn || b >= nn || pieza[a] == pieza[b] {
-            continue;
-        }
-        let (pa, pb) = (pieza[a], pieza[b]);
-        let sitio = match parejas.iter().position(|(p, _)| *p == [pa, pb] || *p == [pb, pa]) {
-            Some(s) => s,
-            None => {
-                parejas.push(([pa, pb], [Vec::new(), Vec::new()]));
-                parejas.len() - 1
-            }
-        };
-        let (piezas, lados) = &mut parejas[sitio];
-        for (x, px) in [(a, pa), (b, pb)] {
-            let lado = &mut lados[usize::from(piezas[1] == px)];
-            if !lado.contains(&x) {
-                lado.push(x);
-            }
-        }
-    }
-    let extremo = |v: Vec<usize>| {
-        if v.len() == 1 {
-            Extremo::Nodo(v[0])
-        } else {
-            Extremo::Medio(v)
-        }
-    };
-    parejas
-        .into_iter()
-        .map(|(_, [a, b])| (extremo(a), extremo(b)))
-        .collect()
-}
-
 /// Rellena `liquido` y deja en `caja` la del líquido en mundo. Ver el puente.
 pub fn rellenar_liquido(
     escena: &Escena,
@@ -171,41 +121,12 @@ pub fn rellenar_liquido(
         caja[2] = mayor(caja[2], p.x + margen);
         caja[3] = mayor(caja[3], p.y + margen);
     }
-    // los puentes: el punto medio de un lado va detrás de los nodos, como un ancla, con la pieza,
-    // el color medio y la gota mayor de sus racimos (la del cuello). No es una gota: el líquido no
-    // la pinta, solo funde su cuello con la burbuja de su pieza (colores.a < 0). Sin sitio, el
-    // primero de sus racimos
-    let pieza: Vec<u32> = (0..nn).map(|i| liquido.nodos[i][3] as u32).collect();
-    let mut anclas = nn;
-    let mut extremo = |e: Extremo, l: &mut LiquidoGpu| -> u32 {
-        match e {
-            Extremo::Nodo(i) => i as u32,
-            Extremo::Medio(v) if anclas >= MAX_NODOS => v[0] as u32,
-            Extremo::Medio(v) => {
-                let cuantos = v.len() as f32;
-                let mut ancla = [0.0, 0.0, 0.0, pieza[v[0]] as f32];
-                let mut color = [0.0, 0.0, 0.0, -1.0];
-                for &i in &v {
-                    ancla[0] += l.nodos[i][0] / cuantos;
-                    ancla[1] += l.nodos[i][1] / cuantos;
-                    ancla[2] = mayor(ancla[2], l.nodos[i][2]);
-                    for (c, d) in color.iter_mut().zip(&l.colores[i]).take(3) {
-                        *c += d / cuantos;
-                    }
-                }
-                l.nodos[anclas] = ancla;
-                l.colores[anclas] = color;
-                anclas += 1;
-                (anclas - 1) as u32
-            }
-        }
-    };
+    // los tubos: la red de canales entre las piezas (`red`)
     let mut na = 0;
-    for (a, b) in puentes(aristas, nn, &pieza) {
+    for (a, b) in red::tender(n, aristas, factor, liquido) {
         if na >= MAX_ARISTAS {
             break;
         }
-        let (a, b) = (extremo(a, liquido), extremo(b, liquido));
         liquido.aristas[na / 2][(na % 2) * 2] = a;
         liquido.aristas[na / 2][(na % 2) * 2 + 1] = b;
         na += 1;
@@ -242,7 +163,9 @@ pub fn rellenar_liquido_en_camara(
 
 #[cfg(test)]
 mod tests {
+    use super::red::{Burbuja, HOLGURA_BURBUJA, JUNTA, corte, hexagono};
     use super::*;
+    use crate::colmena::racimo::{ANCHO, CELDA, centros, radio_racimo};
 
     fn cerca(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4
@@ -386,62 +309,312 @@ mod tests {
         assert_eq!([l.nodos[0][3], l.nodos[1][3], l.nodos[2][3]], [0.0, 1.0, 2.0]);
     }
 
-    /// Varios enlaces entre dos piezas son un solo puente, que sale del punto medio de los racimos
-    /// enlazados de cada lado; los de dentro de una pieza no se dibujan; sin piezas, los enlaces de
-    /// siempre.
-    #[test]
-    fn un_solo_puente_entre_dos_piezas() {
-        // el 0 suelto, enlazado con el 1 y el 2, que son una pieza; el 1 y el 2, enlazados entre sí
-        let p = puentes(&[0, 1, 0, 2, 1, 2], 3, &[0, 1, 1]);
-        assert_eq!(p, vec![(Extremo::Nodo(0), Extremo::Medio(vec![1, 2]))]);
-        // al revés, el mismo puente
-        let p = puentes(&[1, 0, 2, 0], 3, &[0, 1, 1]);
-        assert_eq!(p, vec![(Extremo::Medio(vec![1, 2]), Extremo::Nodo(0))]);
-        // sin piezas, cada uno la suya: los enlaces de siempre, sin repetir
-        let p = puentes(&[0, 1, 1, 2, 0, 1], 3, &[0, 1, 2]);
-        assert_eq!(
-            p,
-            vec![
-                (Extremo::Nodo(0), Extremo::Nodo(1)),
-                (Extremo::Nodo(1), Extremo::Nodo(2))
-            ]
-        );
+    // ---- la red de canales (`red`) ----
+
+    fn racimo(x: f32, y: f32, celdas: u32, rgba: u32) -> Nodo {
+        Nodo {
+            x,
+            y,
+            radio: radio_racimo(celdas),
+            rgba,
+            celdas,
+        }
     }
 
-    /// El punto medio va detrás de los nodos, como un ancla que no es una gota.
-    #[test]
-    fn el_ancla_del_puente_va_detras_de_los_nodos() {
-        let nodos = [
-            nodo(0.0, 0.0, 20.0, 0xff00_00ff),
-            nodo(300.0, -50.0, 10.0, 0x00ff_00ff),
-            nodo(300.0, 50.0, 30.0, 0x0000_ffff),
-        ];
+    /// Los tubos que dibuja el líquido, de índice a índice de `l.nodos`.
+    fn tubos_de(nodos: &[Nodo], aristas: &[u32], piezas: &[u32]) -> (Box<LiquidoGpu>, Vec<(u32, u32)>) {
         let mut l = LiquidoGpu::vacio();
         let mut caja = [0.0; 4];
-        assert!(rellenar_liquido(
-            &escena(3),
-            &nodos,
-            &[0, 1, 0, 2, 1, 2],
-            &[0, 1, 1],
-            &mut l,
-            &mut caja,
-            true
-        ));
-        assert!(
-            cerca(l.cuenta[1], 3.0) && cerca(l.cuenta[2], 1.0),
-            "tres nodos y un puente"
-        );
-        assert_eq!((l.aristas[0][0], l.aristas[0][1]), (0, 3));
-        let encoge = FORMA.gota_vortice / FORMA.gota;
+        let e = escena(nodos.len() as u32);
+        assert!(rellenar_liquido(&e, nodos, aristas, piezas, &mut l, &mut caja, true));
+        let tubos = (0..l.cuenta[2] as usize)
+            .map(|k| (l.aristas[k / 2][(k % 2) * 2], l.aristas[k / 2][(k % 2) * 2 + 1]))
+            .collect();
+        (l, tubos)
+    }
+
+    /// El radio del tubo: lo cerca que puede pasar su eje de una burbuja sin rozarla.
+    fn radio_tubo() -> f32 {
+        FORMA.cuello * FORMA.enlace
+    }
+
+    /// Del centro de un racimo de 5 a su borde por arriba, en la burbuja aproximada: las celdas
+    /// tienen la punta arriba.
+    fn borde_de_arriba() -> f32 {
+        let apotema = (CELDA.alto * ANCHO + CELDA.separacion) * 0.5;
+        let arriba = centros(5, CELDA.alto, CELDA.separacion)
+            .iter()
+            .fold(0.0, |m: f32, c| m.min(c[1]));
+        -arriba + apotema / ANCHO + ANILLO * radio_racimo(5) + HOLGURA_BURBUJA
+    }
+
+    /// Los lados del hexágono, verticales, a su apotema; las puntas, arriba y abajo, a su radio.
+    #[test]
+    fn el_hexagono_tiene_la_punta_arriba() {
+        let a = 10.0;
+        let punta = a / ANCHO;
+        assert!(cerca(hexagono([0.0, 0.0], a), -a));
+        assert!(cerca(hexagono([a, 0.0], a), 0.0) && cerca(hexagono([-a - 3.0, 0.0], a), 3.0));
+        assert!(cerca(hexagono([0.0, -punta], a), 0.0));
+        assert!(cerca(hexagono([0.0, punta + 2.0], a), 2.0));
+    }
+
+    /// Una pieza de varios racimos está en la red en su centro de masa (por celdas): un ancla
+    /// detrás de los nodos, de su pieza, con el color medio y la gota mayor, que no es una gota.
+    /// Los enlaces entre dos piezas son un solo canal; los de dentro de una pieza, ninguno.
+    #[test]
+    fn una_pieza_de_varios_racimos_esta_en_su_centro() {
+        let nodos = [
+            racimo(0.0, 0.0, 4, 0xff00_00ff),
+            racimo(300.0, -40.0, 3, 0x00ff_00ff),
+            racimo(300.0, 50.0, 6, 0x0000_ffff),
+        ];
+        let (l, tubos) = tubos_de(&nodos, &[0, 1, 0, 2, 1, 2], &[0, 1, 1]);
+        assert_eq!(tubos, vec![(0, 3)]);
         let ancla = l.nodos[3];
-        assert!(cerca(ancla[0], 300.0) && cerca(ancla[1], 0.0), "en medio");
-        assert!(cerca(ancla[2], 30.0 * encoge), "con la gota mayor");
-        assert!(cerca(ancla[3], 1.0), "de su pieza");
-        assert!(l.colores[3][3] < 0.0, "no es una gota");
+        assert!(cerca(ancla[0], 300.0) && cerca(ancla[1], (-40.0 * 3.0 + 50.0 * 6.0) / 9.0));
+        let encoge = FORMA.gota_vortice / FORMA.gota;
+        assert!(cerca(ancla[2], radio_racimo(6) * encoge), "la gota mayor");
+        assert!(cerca(ancla[3], 1.0) && l.colores[3][3] < 0.0, "de su pieza, sin gota");
+        assert!(cerca(l.colores[3][1], 3.0 / 9.0) && cerca(l.colores[3][2], 6.0 / 9.0));
+    }
+
+    /// Un canal que pasaría por encima de una burbuja ajena pasa por dentro de ella: entra y sale.
+    /// Basta con que la roce; un poco más lejos, sigue recto.
+    #[test]
+    fn el_canal_que_roza_una_burbuja_pasa_por_ella() {
+        let con_c_a = |y: f32| {
+            let nodos = [
+                racimo(-300.0, 0.0, 4, 0xff00_00ff),
+                racimo(300.0, 0.0, 4, 0x00ff_00ff),
+                racimo(0.0, y, 5, 0x0000_ffff),
+            ];
+            tubos_de(&nodos, &[0, 1], &[0, 1, 2]).1
+        };
+        assert_eq!(con_c_a(0.0), vec![(0, 2), (2, 1)], "por medio");
+        let roza = borde_de_arriba() + radio_tubo() * 0.5;
+        assert_eq!(con_c_a(roza), vec![(0, 2), (2, 1)], "rozando");
+        assert_eq!(con_c_a(borde_de_arriba() + radio_tubo() * 2.0), vec![(0, 1)], "lejos");
+    }
+
+    /// Con varias burbujas por el camino, en cualquier orden y aunque solo las roce el canal ya
+    /// desviado, el camino pasa por todas las que haga falta.
+    #[test]
+    fn el_camino_pasa_por_todas_las_burbujas_que_roza() {
+        let yc = borde_de_arriba() + radio_tubo() * 0.5;
+        // el 3, sin racimo, justo encima del tramo del 2 al 1, lejos del recto del 0 al 1
+        let r = 5.0;
+        let alcance = r * (1.0 + ANILLO) + HOLGURA_BURBUJA;
+        let nodos = [
+            racimo(-300.0, 0.0, 4, 0xff00_00ff),
+            racimo(300.0, 0.0, 4, 0x00ff_00ff),
+            racimo(0.0, yc, 5, 0x0000_ffff),
+            nodo(150.0, yc * 0.5 + alcance + radio_tubo() * 0.5, r, 0xffff_00ff),
+        ];
+        assert_eq!(tubos_de(&nodos, &[0, 1], &[0, 1, 2, 3]).1, vec![(0, 2), (2, 3), (3, 1)]);
+    }
+
+    /// Dos enlaces que van por el mismo sitio comparten el canal: del 0 al 2, por el 1, que está en
+    /// medio, y del 0 al 1: dos tramos, no tres.
+    #[test]
+    fn los_enlaces_por_el_mismo_sitio_comparten_el_canal() {
+        let nodos = [
+            racimo(0.0, 0.0, 4, 0xff00_00ff),
+            racimo(300.0, 0.0, 4, 0x00ff_00ff),
+            racimo(600.0, 10.0, 4, 0x0000_ffff),
+        ];
+        assert_eq!(tubos_de(&nodos, &[0, 2, 0, 1], &[0, 1, 2]).1, vec![(0, 1), (1, 2)]);
+    }
+
+    /// Dos canales que se cruzan se unen: en el cruce, una junta en la que acaban los cuatro tramos,
+    /// un disco sin gota del color medio. Dos que pasan cerca sin cruzarse, no.
+    #[test]
+    fn los_canales_que_se_cruzan_se_unen_en_una_junta() {
+        let nodos = [
+            racimo(-300.0, 0.0, 4, 0xff00_00ff),
+            racimo(300.0, 0.0, 4, 0xff00_00ff),
+            racimo(0.0, -300.0, 4, 0x0000_ffff),
+            racimo(0.0, 300.0, 4, 0x0000_ffff),
+        ];
+        let (l, tubos) = tubos_de(&nodos, &[0, 1, 2, 3], &[0, 1, 2, 3]);
+        assert_eq!(tubos, vec![(0, 4), (4, 1), (2, 4), (4, 3)]);
+        let junta = l.nodos[4];
+        assert!(cerca(junta[0], 0.0) && cerca(junta[1], 0.0), "en el cruce");
+        assert!(cerca(junta[2], JUNTA * FORMA.enlace));
+        assert!(cerca(l.colores[4][3], 0.0), "un disco, sin gota");
         assert!(
-            cerca(l.colores[3][1], 0.5) && cerca(l.colores[3][2], 0.5),
+            cerca(l.colores[4][0], 0.5) && cerca(l.colores[4][2], 0.5),
             "el color medio"
         );
+        // el segundo canal, corrido a un lado del primero: no se cruzan
+        let mut lejos = nodos;
+        lejos[2].x = 400.0;
+        lejos[3].x = 400.0;
+        assert_eq!(tubos_de(&lejos, &[0, 1, 2, 3], &[0, 1, 2, 3]).1, vec![(0, 1), (2, 3)]);
+    }
+
+    /// Generador de escenas al azar, repetible.
+    struct Azar(u32);
+
+    impl Azar {
+        fn sig(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (self.0 >> 8) as f32 / (1u32 << 24) as f32
+        }
+    }
+
+    /// Una escena al azar: hasta MAX_GOTAS racimos sin solaparse, algunos unidos en piezas (pegados a
+    /// otro de su pieza), y enlaces al azar.
+    fn escena_al_azar(azar: &mut Azar) -> (Vec<Nodo>, Vec<u32>, Vec<u32>) {
+        let cuantos = 3 + (azar.sig() * (MAX_GOTAS - 2) as f32) as usize;
+        let colores = [0xff00_00ff, 0x00ff_00ff, 0x0000_ffff, 0xffff_00ff];
+        let mut nodos: Vec<Nodo> = Vec::new();
+        let mut piezas: Vec<u32> = Vec::new();
+        let ocupa = |n: &Nodo| n.radio * 1.4;
+        for i in 0..cuantos {
+            let celdas = 1 + (azar.sig() * 9.0) as u32;
+            let mut nuevo = racimo(0.0, 0.0, celdas, colores[i % 4]);
+            let pegado = i > 0 && azar.sig() < 0.25;
+            let mut puesto = false;
+            for _ in 0..400 {
+                if pegado {
+                    let otro = &nodos[i - 1];
+                    let ang = azar.sig() * std::f32::consts::TAU;
+                    let d = ocupa(otro) + ocupa(&nuevo);
+                    nuevo.x = otro.x + d * ang.cos();
+                    nuevo.y = otro.y + d * ang.sin();
+                } else {
+                    nuevo.x = azar.sig() * 1400.0;
+                    nuevo.y = azar.sig() * 900.0;
+                }
+                let solapa = nodos.iter().enumerate().any(|(j, o)| {
+                    let junto = pegado && j == i - 1;
+                    let d = ((o.x - nuevo.x).powi(2) + (o.y - nuevo.y).powi(2)).sqrt();
+                    !junto && d < ocupa(o) + ocupa(&nuevo) + 10.0
+                });
+                if !solapa {
+                    puesto = true;
+                    break;
+                }
+            }
+            if !puesto {
+                break;
+            }
+            piezas.push(if pegado { piezas[i - 1] } else { i as u32 });
+            nodos.push(nuevo);
+        }
+        let n = nodos.len() as u32;
+        let mut aristas = Vec::new();
+        for _ in 0..(n + (azar.sig() * n as f32) as u32) {
+            aristas.push((azar.sig() * n as f32) as u32 % n);
+            aristas.push((azar.sig() * n as f32) as u32 % n);
+        }
+        (nodos, aristas, piezas)
+    }
+
+    /// En cualquier escena, la red cumple lo que promete:
+    /// - ningún canal roza una burbuja ajena (pasa por dentro de ella o no se acerca);
+    /// - entre dos piezas hay a lo sumo un canal, y ninguno dentro de una pieza;
+    /// - cada pieza tiene un solo punto en la red: todos sus canales salen de él;
+    /// - las dos piezas de cada enlace quedan unidas por canales.
+    #[test]
+    fn la_red_cumple_sus_reglas_en_cualquier_escena() {
+        let mut azar = Azar(7);
+        // las escenas en que algún canal pasa por una pieza que no es la de su enlace: sin
+        // bastantes, la prueba no probaría los caminos
+        let mut desviadas = 0;
+        // y las que tienen alguna junta: sin bastantes, no probaría los cruces
+        let mut con_juntas = 0;
+        for escena_n in 0..300 {
+            let (nodos, aristas, piezas) = escena_al_azar(&mut azar);
+            let (l, tubos) = tubos_de(&nodos, &aristas, &piezas);
+            let pieza_de = |k: u32| l.nodos[k as usize][3] as u32;
+            let punto = |k: u32| [l.nodos[k as usize][0], l.nodos[k as usize][1]];
+            let mut formas = Vec::new();
+            let burbujas: Vec<Burbuja> = nodos
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Burbuja::de(i, p, 1.0, &mut formas))
+                .collect();
+            let mut parejas: Vec<[u32; 2]> = Vec::new();
+            let mut su_punto: Vec<(u32, u32)> = Vec::new();
+            for &(a, b) in &tubos {
+                let (pa, pb) = (pieza_de(a), pieza_de(b));
+                assert_ne!(pa, pb, "escena {escena_n}: un canal dentro de una pieza");
+                let pareja = [pa.min(pb), pa.max(pb)];
+                assert!(!parejas.contains(&pareja), "escena {escena_n}: dos canales {pareja:?}");
+                parejas.push(pareja);
+                for (i, bu) in burbujas.iter().enumerate() {
+                    if piezas[i] == pa || piezas[i] == pb {
+                        continue;
+                    }
+                    let hueco = bu.a_segmento(punto(a), punto(b));
+                    assert!(
+                        hueco > radio_tubo(),
+                        "escena {escena_n}: el canal {a}-{b} roza el racimo {i} ({hueco})"
+                    );
+                }
+                for (p, k) in [(pa, a), (pb, b)] {
+                    match su_punto.iter().find(|(q, _)| *q == p) {
+                        Some(&(_, otro)) => {
+                            assert_eq!(otro, k, "escena {escena_n}: la pieza {p}, por dos sitios")
+                        }
+                        None => su_punto.push((p, k)),
+                    }
+                }
+            }
+            let enlazadas = |p: [u32; 2]| {
+                aristas.chunks_exact(2).any(|par| {
+                    let (a, b) = (piezas[par[0] as usize], piezas[par[1] as usize]);
+                    [a.min(b), a.max(b)] == p
+                })
+            };
+            let de_verdad = |p: [u32; 2]| (p[1] as usize) < nodos.len();
+            if parejas.iter().any(|&p| !de_verdad(p)) {
+                con_juntas += 1;
+            }
+            if parejas.iter().any(|&p| de_verdad(p) && !enlazadas(p)) {
+                desviadas += 1;
+            }
+            // la red es plana: dos tubos solo se tocan en un extremo que comparten (una junta, si
+            // se cruzaban)
+            for (i, &(a, b)) in tubos.iter().enumerate() {
+                for &(c, d) in &tubos[i + 1..] {
+                    if a == c || a == d || b == c || b == d {
+                        continue;
+                    }
+                    assert!(
+                        corte(punto(a), punto(b), punto(c), punto(d)).is_none(),
+                        "escena {escena_n}: {a}-{b} cruza {c}-{d} sin junta"
+                    );
+                }
+            }
+            // las piezas unidas por canales (las juntas, piezas de un punto)
+            let mut grupo: std::collections::HashMap<u32, u32> = Default::default();
+            fn raiz(g: &std::collections::HashMap<u32, u32>, x: u32) -> u32 {
+                let mut x = x;
+                while let Some(&y) = g.get(&x).filter(|&&y| y != x) {
+                    x = y;
+                }
+                x
+            }
+            for pareja in &parejas {
+                let (a, b) = (raiz(&grupo, pareja[0]), raiz(&grupo, pareja[1]));
+                if a != b {
+                    grupo.insert(a, b);
+                }
+            }
+            for par in aristas.chunks_exact(2) {
+                let (pa, pb) = (piezas[par[0] as usize], piezas[par[1] as usize]);
+                assert_eq!(
+                    raiz(&grupo, pa),
+                    raiz(&grupo, pb),
+                    "escena {escena_n}: el enlace {par:?} sin canal"
+                );
+            }
+        }
+        assert!(desviadas >= 30, "solo {desviadas} escenas con desvíos");
+        assert!(con_juntas >= 30, "solo {con_juntas} escenas con cruces");
     }
 
     /// Pasadas MAX_GOTAS, círculos: no hay distancia de su gota que leer.

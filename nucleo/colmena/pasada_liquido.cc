@@ -91,8 +91,10 @@ float4 main(in Entrada i) : SV_TARGET {
   // sola burbuja (Katana, 2026-11-24). Cada pieza del píxel lleva su campo, y el cuello de un enlace
   // se funde con la burbuja de la pieza de cada extremo, así que un enlace que sale de una pieza por
   // otro racimo que el suyo también tiene cuello. Al final gana el más cercano. Y los tubos de los
-  // enlaces se funden entre sí, sin las gotas, en un campo aparte : dos enlaces que se cruzan se
-  // funden, como en nodos antes de separar las gotas (487781a)
+  // enlaces se unen entre sí, sin las gotas, en un campo aparte : donde se solapan son un solo canal
+  // del mismo ancho, y donde se separan, una Y limpia. Con la fusión del cuello (antes, 487781a) dos
+  // tubos cercanos tendían una membrana a medias, con agujeros, y dos que se solapaban daban un canal
+  // más ancho (Katana, 2026-11-26). Qué tubos hay lo decide la red (motor/src/colmena/liquido/red.rs)
   float dn = 1e9;
   float de = 1e9;
   float3 coln = float3(0.0, 0.0, 0.0);
@@ -148,11 +150,11 @@ float4 main(in Entrada i) : SV_TARGET {
       float2 pa = nodos[a].xy;
       float2 ab = nodos[b].xy - pa;
       float t = saturate(dot(p - pa, ab) / max(dot(ab, ab), 1e-6));
-      // el tubo del enlace, del grosor de los de nodos, con su color, el del tramo; con los demás
-      // tubos, que se funden como en nodos
+      // el tubo del enlace, del grosor de los de nodos, con su color, el del tramo; unido a los
+      // demás tubos con un redondeo de su radio : engorda a lo sumo un cuarto de él donde se tocan
       float tubo = length(p - pa - ab * t) - forma.y * anillo.y;
       float3 colc = lerp(colores[a].rgb, colores[b].rgb, t);
-      dt = smin(tubo, dt, forma.z * anillo.y, h);
+      dt = smin(tubo, dt, forma.y * anillo.y, h);
       colt = lerp(colt, colc, h);
       // y el cuello, el tubo fundido con la burbuja de la pieza de cada extremo (una vez si los
       // dos son de la misma), tan grande como la gota del extremo, como en nodos; al fundirse, su

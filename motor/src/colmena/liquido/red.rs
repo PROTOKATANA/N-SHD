@@ -1,0 +1,445 @@
+//! La red de canales de la colmena: qué tubos dibuja el líquido, y entre qué puntos.
+//!
+//! Los nodos de la red son las piezas: cada pieza es una burbuja, y todos sus canales salen de su
+//! centro, así que los que llegan a una pieza no se cruzan entre sí. Un tramo recto entre dos piezas
+//! vale si no roza ninguna burbuja ajena (`Piezas::libre`). Cada enlace va de su pieza a la otra por
+//! el camino más corto de tramos que valen: si el recto roza una burbuja, el camino pasa por dentro
+//! de ella, sean cuantas sean y en cualquier orden. Lo que se dibuja es la unión de los caminos,
+//! cada tramo una vez: dos enlaces que van por el mismo sitio comparten el canal.
+//!
+//! Con el shader, que une los tubos sin fundirlos (`nucleo/colmena/pasada_liquido`), es lo que
+//! evita los canales fundidos a medias, con agujeros, o más anchos. Sustituye a las reglas sueltas
+//! de antes (un puente por pareja, ancla común, absorción, canal único), que cubrían cada una un
+//! caso (Katana, 2026-11-26).
+
+use super::super::puente::{LiquidoGpu, Nodo};
+use super::super::racimo::{ANCHO, CELDA, centros};
+use super::{ANILLO, FORMA, MAX_GOTAS, MAX_NODOS, mayor, menor};
+
+/// Lo que se ensancha la burbuja aproximada en la CPU sobre sus celdas pegadas y su anillo, en
+/// mundo: el campo de la gota asoma un poco más allá. Mejor pasar por una burbuja que apenas no
+/// toca el canal que dejar uno que se ve tocándola.
+pub const HOLGURA_BURBUJA: f32 = 2.0;
+
+/// Distancia de `p` al segmento de `a` a `b`, y dónde cae en él (0 en `a`, 1 en `b`).
+pub(super) fn al_segmento(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> (f32, f32) {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let ap = [p[0] - a[0], p[1] - a[1]];
+    let largo = ab[0] * ab[0] + ab[1] * ab[1];
+    let t = if largo > 1e-12 {
+        ((ap[0] * ab[0] + ap[1] * ab[1]) / largo).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let d = [ap[0] - ab[0] * t, ap[1] - ab[1] * t];
+    ((d[0] * d[0] + d[1] * d[1]).sqrt(), t)
+}
+
+fn distancia(a: [f32; 2], b: [f32; 2]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+/// Distancia con signo de `q` a un hexágono con la punta arriba de apotema `a`, centrado en el
+/// origen: negativa dentro.
+pub(super) fn hexagono(q: [f32; 2], a: f32) -> f32 {
+    // la del hexágono con los lados de arriba y abajo planos, con x e y cambiadas
+    let (kx, ky) = (-ANCHO, 0.5);
+    let mut p = [q[1].abs(), q[0].abs()];
+    let d = 2.0 * menor(kx * p[0] + ky * p[1], 0.0);
+    p = [p[0] - d * kx, p[1] - d * ky];
+    let lado = a / (2.0 * ANCHO);
+    p = [p[0] - p[0].clamp(-lado, lado), p[1] - a];
+    (p[0] * p[0] + p[1] * p[1]).sqrt() * p[1].signum()
+}
+
+/// La burbuja de un racimo, aproximada en la CPU: sus celdas, pegadas a sus vecinas, como
+/// hexágonos ensanchados por `borde`; un nodo sin racimo, el círculo de su gota.
+pub(super) struct Burbuja {
+    pub centro: [f32; 2],
+    celdas: Vec<[f32; 2]>,
+    /// La apotema de cada celda; 0, un círculo de radio `borde`.
+    apotema: f32,
+    borde: f32,
+    /// Lo que cubre todo desde el centro: para descartarla deprisa.
+    pub cubre: f32,
+}
+
+impl Burbuja {
+    /// La del nodo `i` de `n`, con el factor de la cámara.
+    pub fn de(i: usize, p: &Nodo, factor: f32, formas: &mut Vec<(u32, Vec<[f32; 2]>)>) -> Self {
+        let radio = p.radio * factor;
+        let centro = [p.x, p.y];
+        if p.celdas == 0 || i >= MAX_GOTAS {
+            let r = if i < MAX_GOTAS {
+                radio * (1.0 + ANILLO)
+            } else {
+                radio * FORMA.gota
+            } + HOLGURA_BURBUJA * factor;
+            return Burbuja {
+                centro,
+                celdas: vec![centro],
+                apotema: 0.0,
+                borde: r,
+                cubre: r,
+            };
+        }
+        let sitio = match formas.iter().position(|(c, _)| *c == p.celdas) {
+            Some(s) => s,
+            None => {
+                formas.push((p.celdas, centros(p.celdas, CELDA.alto, CELDA.separacion)));
+                formas.len() - 1
+            }
+        };
+        let celdas: Vec<[f32; 2]> = formas[sitio]
+            .1
+            .iter()
+            .map(|c| [p.x + c[0] * factor, p.y + c[1] * factor])
+            .collect();
+        let apotema = (CELDA.alto * ANCHO + CELDA.separacion) * 0.5 * factor;
+        let borde = ANILLO * radio + HOLGURA_BURBUJA * factor;
+        let lejos = celdas.iter().fold(0.0, |m, c| mayor(m, distancia(*c, centro)));
+        Burbuja {
+            centro,
+            celdas,
+            apotema,
+            borde,
+            cubre: lejos + apotema / ANCHO + borde,
+        }
+    }
+
+    /// Distancia con signo de `p` a la burbuja.
+    pub fn a_punto(&self, p: [f32; 2]) -> f32 {
+        self.celdas.iter().fold(f32::MAX, |m, c| {
+            let q = [p[0] - c[0], p[1] - c[1]];
+            let d = if self.apotema > 0.0 {
+                hexagono(q, self.apotema)
+            } else {
+                (q[0] * q[0] + q[1] * q[1]).sqrt()
+            };
+            menor(m, d - self.borde)
+        })
+    }
+
+    /// Distancia con signo del segmento de `a` a `b` a la burbuja: la de sus extremos, la del punto
+    /// del segmento más cerca de cada celda y la de cada esquina de cada celda al segmento (lo más
+    /// cerca de un polígono convexo a una recta es una esquina).
+    pub fn a_segmento(&self, a: [f32; 2], b: [f32; 2]) -> f32 {
+        let mut d = menor(self.a_punto(a), self.a_punto(b));
+        for c in &self.celdas {
+            let (_, t) = al_segmento(*c, a, b);
+            let q = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            d = menor(d, self.a_punto(q));
+            if self.apotema > 0.0 {
+                let punta = self.apotema / ANCHO;
+                for k in 0..6 {
+                    let ang = (30.0 + 60.0 * k as f32).to_radians();
+                    let v = [c[0] + punta * ang.cos(), c[1] + punta * ang.sin()];
+                    d = menor(d, al_segmento(v, a, b).0 - self.borde);
+                }
+            }
+        }
+        d
+    }
+}
+
+/// Una pieza: sus racimos, su centro (el de masa de sus celdas) y su burbuja, la de sus racimos.
+struct Pieza {
+    id: u32,
+    racimos: Vec<usize>,
+    centro: [f32; 2],
+    burbujas: Vec<Burbuja>,
+    /// Lo que cubre su burbuja desde su centro.
+    cubre: f32,
+}
+
+/// Las piezas de la escena, y qué tramos rectos entre ellas valen.
+pub(super) struct Piezas {
+    piezas: Vec<Pieza>,
+    /// Lo cerca que puede pasar el eje de un tramo de una burbuja ajena sin rozarla: el radio del
+    /// tubo.
+    alcance: f32,
+    /// Lo que se sabe de cada tramo: 0, sin mirar; 1, vale; 2, roza una burbuja.
+    libres: Vec<u8>,
+}
+
+impl Piezas {
+    /// Las de los nodos `n` (con su pieza en `pieza`), en el orden en que aparece su primer racimo.
+    pub fn de(n: &[Nodo], pieza: &[u32], factor: f32) -> Self {
+        let mut formas = Vec::new();
+        let mut piezas: Vec<Pieza> = Vec::new();
+        for (i, p) in n.iter().enumerate() {
+            let b = Burbuja::de(i, p, factor, &mut formas);
+            match piezas.iter_mut().find(|q| q.id == pieza[i]) {
+                Some(q) => {
+                    q.racimos.push(i);
+                    q.burbujas.push(b);
+                }
+                None => piezas.push(Pieza {
+                    id: pieza[i],
+                    racimos: vec![i],
+                    centro: [0.0; 2],
+                    burbujas: vec![b],
+                    cubre: 0.0,
+                }),
+            }
+        }
+        for q in &mut piezas {
+            let peso = |i: usize| n[i].celdas.max(1) as f32;
+            let total: f32 = q.racimos.iter().map(|&i| peso(i)).sum();
+            q.centro = q.racimos.iter().fold([0.0, 0.0], |m, &i| {
+                [m[0] + n[i].x * peso(i) / total, m[1] + n[i].y * peso(i) / total]
+            });
+            q.cubre = q
+                .burbujas
+                .iter()
+                .fold(0.0, |m, b| mayor(m, distancia(q.centro, b.centro) + b.cubre));
+        }
+        let cuantas = piezas.len();
+        Piezas {
+            piezas,
+            alcance: FORMA.cuello * FORMA.enlace * factor,
+            libres: vec![0; cuantas * cuantas],
+        }
+    }
+
+    pub fn cuantas(&self) -> usize {
+        self.piezas.len()
+    }
+
+    /// La pieza de número `id`.
+    pub fn indice(&self, id: u32) -> Option<usize> {
+        self.piezas.iter().position(|q| q.id == id)
+    }
+
+    /// Si el tramo recto del centro de `p` al de `q` no roza ninguna burbuja ajena: ninguna queda a
+    /// menos del radio del tubo de su eje.
+    pub fn libre(&mut self, p: usize, q: usize) -> bool {
+        let k = p.min(q) * self.piezas.len() + p.max(q);
+        if self.libres[k] == 0 {
+            let (a, b) = (self.piezas[p].centro, self.piezas[q].centro);
+            let roza = self.piezas.iter().enumerate().any(|(r, pr)| {
+                r != p
+                    && r != q
+                    && al_segmento(pr.centro, a, b).0 - pr.cubre <= self.alcance
+                    && pr.burbujas.iter().any(|bu| bu.a_segmento(a, b) <= self.alcance)
+            });
+            self.libres[k] = if roza { 2 } else { 1 };
+        }
+        self.libres[k] == 1
+    }
+
+    /// El camino más corto de tramos libres de `origen` a `destino`, de pieza en pieza, o `None` si
+    /// no hay. Es A*, con la distancia en línea recta hasta el destino, que nunca pasa de lo que
+    /// falta: sale el más corto. Cada tramo se mira (`libre`) solo cuando le toca salir de la cola, y
+    /// no al ponerlo en ella: casi todos los caminos son rectos o casi, y así se miran unos pocos
+    /// tramos y no todos. Los empates, al de menor índice: el mismo camino en cada fotograma.
+    pub fn camino(&mut self, origen: usize, destino: usize) -> Option<Vec<usize>> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        const NINGUNA: usize = usize::MAX;
+        let n = self.piezas.len();
+        let fin = self.piezas[destino].centro;
+        let falta = |c: [f32; 2]| distancia(c, fin);
+        let mut antes = vec![NINGUNA; n];
+        let mut hecha = vec![false; n];
+        // (lo que mide el camino con lo que falta, lo andado, la pieza, de dónde viene); las
+        // distancias, positivas, se ordenan igual que sus bits
+        let mut cola = BinaryHeap::new();
+        cola.push(Reverse((
+            falta(self.piezas[origen].centro).to_bits(),
+            0_u32,
+            origen,
+            NINGUNA,
+        )));
+        while let Some(Reverse((_, andado, q, de))) = cola.pop() {
+            if hecha[q] || (de != NINGUNA && !self.libre(de, q)) {
+                continue;
+            }
+            hecha[q] = true;
+            antes[q] = de;
+            if q == destino {
+                let mut camino = vec![q];
+                let mut x = q;
+                while antes[x] != NINGUNA {
+                    x = antes[x];
+                    camino.push(x);
+                }
+                camino.reverse();
+                return Some(camino);
+            }
+            let andado = f32::from_bits(andado);
+            let cq = self.piezas[q].centro;
+            for (r, pr) in self.piezas.iter().enumerate() {
+                if !hecha[r] {
+                    let g = andado + distancia(cq, pr.centro);
+                    cola.push(Reverse(((g + falta(pr.centro)).to_bits(), g.to_bits(), r, q)));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Los tramos de la red: parejas de piezas (por su índice en `Piezas`), cada una una vez, en el orden
+/// en que las usa el primer enlace que pasa por ellas. `enlaces`, parejas de piezas distintas. Un
+/// enlace sin camino libre (piezas amontonadas) va recto.
+pub(super) fn tramos(piezas: &mut Piezas, enlaces: &[[usize; 2]]) -> Vec<[usize; 2]> {
+    let mut tramos: Vec<[usize; 2]> = Vec::new();
+    for &[a, b] in enlaces {
+        let camino = piezas.camino(a, b).unwrap_or_else(|| vec![a, b]);
+        for w in camino.windows(2) {
+            if !tramos.contains(&[w[0], w[1]]) && !tramos.contains(&[w[1], w[0]]) {
+                tramos.push([w[0], w[1]]);
+            }
+        }
+    }
+    tramos
+}
+
+/// Rellena los tubos del líquido: la red de los `aristas` de los nodos `n` (sus piezas, en
+/// `l.nodos[i][3]`), con cada pieza en su centro. Una pieza de un racimo es ese racimo; la de varios,
+/// un ancla detrás de los nodos, en su centro, con su número, el color medio de sus racimos (por sus
+/// celdas) y la gota mayor (la del cuello). El ancla no es una gota: el líquido no la pinta, solo
+/// funde su cuello con la burbuja de su pieza (`colores.a < 0`). Sin sitio, el primero de sus
+/// racimos. Devuelve los tubos, de índice a índice de `l.nodos`.
+pub(super) fn tender(n: &[Nodo], aristas: &[u32], factor: f32, l: &mut LiquidoGpu) -> Vec<(u32, u32)> {
+    let nn = n.len();
+    let pieza: Vec<u32> = (0..nn).map(|i| l.nodos[i][3] as u32).collect();
+    let mut piezas = Piezas::de(n, &pieza, factor);
+    let mut enlaces: Vec<[usize; 2]> = Vec::new();
+    for par in aristas.chunks_exact(2) {
+        let (a, b) = (par[0] as usize, par[1] as usize);
+        if a >= nn || b >= nn || pieza[a] == pieza[b] {
+            continue;
+        }
+        let (Some(pa), Some(pb)) = (piezas.indice(pieza[a]), piezas.indice(pieza[b])) else {
+            continue;
+        };
+        if !enlaces.contains(&[pa, pb]) && !enlaces.contains(&[pb, pa]) {
+            enlaces.push([pa, pb]);
+        }
+    }
+    let tramos = tramos(&mut piezas, &enlaces);
+    // el punto de cada pieza en la red: su racimo o su ancla, la primera vez que hace falta
+    let mut punto: Vec<Option<u32>> = vec![None; piezas.cuantas()];
+    let mut anclas = nn;
+    let mut punto_de = |p: usize, l: &mut LiquidoGpu| -> u32 {
+        if let Some(k) = punto[p] {
+            return k;
+        }
+        let q = &piezas.piezas[p];
+        let k = if q.racimos.len() == 1 || anclas >= MAX_NODOS {
+            q.racimos[0] as u32
+        } else {
+            let total: f32 = q.racimos.iter().map(|&i| n[i].celdas.max(1) as f32).sum();
+            let mut color = [0.0, 0.0, 0.0, -1.0];
+            let mut gota: f32 = 0.0;
+            for &i in &q.racimos {
+                let w = n[i].celdas.max(1) as f32 / total;
+                for (c, d) in color.iter_mut().zip(&l.colores[i]).take(3) {
+                    *c += d * w;
+                }
+                gota = mayor(gota, l.nodos[i][2]);
+            }
+            l.nodos[anclas] = [q.centro[0], q.centro[1], gota, q.id as f32];
+            l.colores[anclas] = color;
+            anclas += 1;
+            (anclas - 1) as u32
+        };
+        punto[p] = Some(k);
+        k
+    };
+    let tubos: Vec<(u32, u32)> = tramos
+        .into_iter()
+        .map(|[a, b]| (punto_de(a, l), punto_de(b, l)))
+        .collect();
+    cruzar(tubos, anclas, factor, l)
+}
+
+/// El radio de una junta, en radios del enlace: con él, lo que mide su disco y lo que se funden con
+/// él los tubos que llegan (la gota y el cuello de un nodo sin racimo).
+pub const JUNTA: f32 = 0.4;
+
+/// Las juntas son piezas de un punto, con números a partir de este: ninguno es el de una pieza
+/// (los de las piezas son índices de nodo, o los que da quien integra, mucho menores), y caben
+/// exactos en el `f32` de `nodos.w` (hasta 2²⁴).
+const PIEZA_JUNTA: u32 = 16_000_000;
+
+/// Donde se cortan los segmentos de `a` a `b` y de `c` a `d`, por dentro de los dos (sin sus
+/// extremos): lo que va de `a` a `b` y de `c` a `d`, de 0 a 1. Paralelos, ninguno.
+pub(super) fn corte(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> Option<(f32, f32)> {
+    let cruz = |u: [f32; 2], v: [f32; 2]| u[0] * v[1] - u[1] * v[0];
+    let (r, s) = ([b[0] - a[0], b[1] - a[1]], [d[0] - c[0], d[1] - c[1]]);
+    let den = cruz(r, s);
+    if den.abs() <= 1e-6 * (distancia(a, b) * distancia(c, d)) {
+        return None;
+    }
+    let ac = [c[0] - a[0], c[1] - a[1]];
+    let (t, u) = (cruz(ac, s) / den, cruz(ac, r) / den);
+    const BORDE: f32 = 1e-4;
+    let dentro = |x: f32| x > BORDE && x < 1.0 - BORDE;
+    (dentro(t) && dentro(u)).then_some((t, u))
+}
+
+/// Donde dos canales se cruzan, una junta: un nodo de la red en el cruce, en el que acaban los
+/// cuatro tramos, que se funden con ella como con un nodo sin racimo. Así dos canales que se cruzan
+/// se unen, y dos que no se tocan no se funden (Katana, 2026-11-26). La red queda plana: ningún tubo
+/// cruza otro salvo en una junta o en un extremo que comparten. La junta va detrás de las anclas,
+/// sin gota (`colores.a = 0`: su disco), con el color medio de los dos canales en el cruce. Sin
+/// sitio, se cruzan sin junta. `tubos`, de índice a índice de `l.nodos`; `anclas`, el primer sitio
+/// libre detrás de los nodos.
+fn cruzar(tubos: Vec<(u32, u32)>, anclas: usize, factor: f32, l: &mut LiquidoGpu) -> Vec<(u32, u32)> {
+    let punto = |k: u32| [l.nodos[k as usize][0], l.nodos[k as usize][1]];
+    let color = |k: u32, otro: u32, t: f32| {
+        let (a, b) = (l.colores[k as usize], l.colores[otro as usize]);
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ]
+    };
+    // los cortes de cada tubo (dónde y con qué junta) y las juntas, con su sitio en el cbuffer
+    let mut cortes: Vec<Vec<(f32, u32)>> = vec![Vec::new(); tubos.len()];
+    let mut juntas: Vec<([f32; 4], [f32; 4])> = Vec::new();
+    for (i, &(a, b)) in tubos.iter().enumerate() {
+        for (j, &(c, d)) in tubos.iter().enumerate().skip(i + 1) {
+            if a == c || a == d || b == c || b == d || anclas + juntas.len() >= MAX_NODOS {
+                continue;
+            }
+            let Some((t, u)) = corte(punto(a), punto(b), punto(c), punto(d)) else {
+                continue;
+            };
+            let (pa, pb) = (punto(a), punto(b));
+            let x = [pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t];
+            let (c1, c2) = (color(a, b, t), color(c, d, u));
+            let k = (anclas + juntas.len()) as u32;
+            juntas.push((
+                [
+                    x[0],
+                    x[1],
+                    JUNTA * FORMA.enlace * factor,
+                    (PIEZA_JUNTA + juntas.len() as u32) as f32,
+                ],
+                [(c1[0] + c2[0]) * 0.5, (c1[1] + c2[1]) * 0.5, (c1[2] + c2[2]) * 0.5, 0.0],
+            ));
+            cortes[i].push((t, k));
+            cortes[j].push((u, k));
+        }
+    }
+    for (k, (nodo, color)) in juntas.into_iter().enumerate() {
+        l.nodos[anclas + k] = nodo;
+        l.colores[anclas + k] = color;
+    }
+    // cada tubo, partido en sus juntas por orden
+    let mut salida = Vec::with_capacity(tubos.len());
+    for ((a, b), mut cs) in tubos.into_iter().zip(cortes) {
+        cs.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut desde = a;
+        for (_, k) in cs {
+            salida.push((desde, k));
+            desde = k;
+        }
+        salida.push((desde, b));
+    }
+    salida
+}
