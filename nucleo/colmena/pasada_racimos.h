@@ -9,8 +9,9 @@
 namespace shd :: colmena {
 
 // Los racimos de hexágonos : las celdas de cada nodo, con la punta arriba y las esquinas
-// redondeadas, del color de su nodo, como en la colmena de pestañas de CORTEX. Van encima de
-// todo, en lugar de la gota, que no se pinta. Rígidos : aún no siguen a su gota cuando se aplasta
+// redondeadas, del color de su nodo, como en la colmena de pestañas de CORTEX. Solo los que no
+// tienen gota (pasado MAX_GOTAS) : a los demás los pinta su gota, deformados con el líquido. Van
+// encima del líquido, rígidos, sobre el círculo que les pone
 
 class PasadaRacimos : public Pasada {
 

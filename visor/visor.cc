@@ -1020,7 +1020,7 @@ class EscenaColmena final : public Escena {
 
 public:
 
-	explicit EscenaColmena(const shd :: Gpu & gpu) : gpu_(gpu) , celdas_(celdas_de_entorno()) , gotas_(static_cast<std :: uint32_t>(celdas_.size())) {
+	explicit EscenaColmena(const shd :: Gpu & gpu) : gpu_(gpu) , celdas_(celdas_de_entorno()) , gotas_(std :: min(static_cast<std :: uint32_t>(celdas_.size()) , shd :: colmena :: max_gotas())) , racimos_(static_cast<std :: uint32_t>(celdas_.size())) {
 
 		const char * fps = std :: getenv("SHD_NODOS_FPS") ;
 
@@ -1045,6 +1045,10 @@ public:
 
 		for (auto & g : todas) { pasadas_.push_back(std :: move(g)) ; }
 
+		// los racimos sin gota (pasado max_gotas), encima del líquido
+
+		if (racimos_ > gotas_) { pasadas_.push_back(std :: make_unique<shd :: colmena :: PasadaRacimos>()) ; }
+
 		if (std :: getenv("SHD_BANCO_GPU")) {
 
 			banco_ = std :: make_unique<BancoVisor>() ;
@@ -1063,11 +1067,11 @@ public:
 
 		const std :: uint32_t colores[] = { 0x89b4faff , 0xf38ba8ff , 0xa6e3a1ff , 0xf9e2afff , 0xcba6f7ff , 0xfab387ff } ;
 
-		for (std :: uint32_t i = 0 ; i < gotas_ ; i++) {
+		for (std :: uint32_t i = 0 ; i < racimos_ ; i++) {
 
 			nodos_.push_back({ 0 , 0 , shd :: colmena :: radio_racimo(celdas_[i]) , colores[i % 6] , celdas_[i] }) ;
 
-			if (i + 1 < gotas_) { aristas_.insert(aristas_.end() , { i , i + 1 }) ; }
+			if (i + 1 < racimos_) { aristas_.insert(aristas_.end() , { i , i + 1 }) ; }
 
 		}
 
@@ -1089,7 +1093,7 @@ public:
 
 		escena_.factor_radio = 1 ;
 
-		escena_.cuenta_nodos = gotas_ ;
+		escena_.cuenta_nodos = racimos_ ;
 
 		escena_.ancho = ancho ;
 
@@ -1188,7 +1192,7 @@ public:
 
 private:
 
-	// Las celdas de cada nodo, de SHD_COLMENA_CELDAS (de serie, 5,3,10,7,2,4), hasta max_gotas nodos
+	// Las celdas de cada nodo, de SHD_COLMENA_CELDAS (de serie, 5,3,10,7,2,4), hasta max_racimos nodos
 
 	static std :: vector<std :: uint32_t> celdas_de_entorno() {
 
@@ -1198,7 +1202,7 @@ private:
 
 		std :: vector<std :: uint32_t> lista ;
 
-		while (!resto.empty() && lista.size() < shd :: colmena :: max_gotas()) {
+		while (!resto.empty() && lista.size() < shd :: colmena :: max_racimos()) {
 
 			const std :: size_t coma = resto.find(',') ;
 
@@ -1243,7 +1247,11 @@ private:
 
 	std :: vector<std :: uint32_t> celdas_ ;
 
+	// las gotas, de los primeros racimos hasta max_gotas; los demás, rígidos, en la pasada de los racimos
+
 	std :: uint32_t gotas_ ;
+
+	std :: uint32_t racimos_ ;
 
 	std :: vector<std :: unique_ptr<shd :: colmena :: Pasada>> pasadas_ ;
 
@@ -1317,7 +1325,7 @@ private:
 
 		constexpr std :: uint32_t empieza = 60 , llega = 72 , suelta = 150 ;
 
-		if (cuenta_ < empieza || std :: max(choque_de_.first , choque_de_.second) >= gotas_) { return r ; }
+		if (cuenta_ < empieza || std :: max(choque_de_.first , choque_de_.second) >= racimos_) { return r ; }
 
 		if (cuenta_ == empieza) {
 
@@ -1378,13 +1386,13 @@ private:
 
 		const float mece = guion_ ? 20.0f : 0.0f ;
 
-		for (std :: uint32_t i = 0 ; i < gotas_ ; i++) {
+		for (std :: uint32_t i = 0 ; i < racimos_ ; i++) {
 
 			if (static_cast<int>(i) == agarrado_) { continue ; }
 
 			const float fi = static_cast<float>(i) ;
 
-			const float a = 6.2831853f * fi / static_cast<float>(gotas_) + 0.15f * t ;
+			const float a = 6.2831853f * fi / static_cast<float>(racimos_) + 0.15f * t ;
 
 			nodos_[i].x = rx * std :: cos(a) + mece * std :: sin(0.9f * t + fi) ;
 

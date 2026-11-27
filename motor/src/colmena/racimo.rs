@@ -10,10 +10,13 @@
 use std::collections::HashMap;
 
 use super::color_rgba;
+use super::liquido::MAX_GOTAS;
 use super::puente::{Escena, Nodo, RacimosGpu};
 
-/// Racimos que caben en el cbuffer: el líquido rodea con su forma, como mucho, a tantos nodos.
-pub const MAX_RACIMOS: usize = 16;
+/// Racimos que caben en el cbuffer de los racimos (Katana, 2026-11-27: 128, para que quepan los
+/// grupos de pestañas de CORTEX). Los primeros `MAX_GOTAS` los pinta su gota; los demás, sin gota,
+/// la pasada de los racimos, rígidos, sobre el círculo que les pone el líquido.
+pub const MAX_RACIMOS: usize = 128;
 
 /// Celdas que caben en el cbuffer, entre todos los racimos.
 pub const MAX_CELDAS: usize = 512;
@@ -241,7 +244,8 @@ impl EstadoRacimos {
         let cuantos = (escena.cuenta_nodos as usize).min(nodos.len()).min(MAX_RACIMOS);
         let mut usadas = 0;
         for (i, n) in nodos[..cuantos].iter().enumerate() {
-            let bien = n.x.is_finite() && n.y.is_finite();
+            // los que tienen gota los pinta ella, deformados con el líquido
+            let bien = i >= MAX_GOTAS && n.x.is_finite() && n.y.is_finite();
             let celdas = if bien {
                 (n.celdas as usize).min(MAX_CELDAS - usadas)
             } else {
@@ -351,7 +355,15 @@ mod tests {
 
     #[test]
     fn rellena_los_racimos_seguidos() {
-        let nodos = [
+        let con_gota = Nodo {
+            x: 0.0,
+            y: 0.0,
+            radio: 30.0,
+            rgba: 0xffff_ffff,
+            celdas: 4,
+        };
+        let mut nodos = vec![con_gota; MAX_GOTAS];
+        nodos.extend([
             Nodo {
                 x: 0.0,
                 y: 0.0,
@@ -366,20 +378,23 @@ mod tests {
                 rgba: 0x00ff_00ff,
                 celdas: 3,
             },
-        ];
+        ]);
         let e = Escena {
             escala: 1.0,
             factor_radio: 1.0,
-            cuenta_nodos: 2,
+            cuenta_nodos: nodos.len() as u32,
             ..Escena::default()
         };
         let mut r = RacimosGpu::vacio();
         assert!(EstadoRacimos::default().rellenar(&e, &nodos, &mut r));
-        assert_eq!(r.cuenta, [8.0, 2.0, 0.0, 0.0]);
-        assert_eq!(r.racimos[0], [0, 5, 0, 0]);
-        assert_eq!(r.racimos[1], [5, 3, 0, 0]);
-        assert_eq!(r.celdas[5][2], 1.0, "su racimo");
+        // los que tienen gota no llevan celdas aquí: las pinta su gota
+        let (a, b) = (MAX_GOTAS, MAX_GOTAS + 1);
+        assert_eq!(r.cuenta, [8.0, nodos.len() as f32, 0.0, 0.0]);
+        assert_eq!(r.racimos[0], [0, 0, 0, 0]);
+        assert_eq!(r.racimos[a], [0, 5, 0, 0]);
+        assert_eq!(r.racimos[b], [5, 3, 0, 0]);
+        assert_eq!(r.celdas[5][2], b as f32, "su racimo");
         assert!(r.celdas[5][0] > 50.0, "junto a su nodo");
-        assert_eq!(r.colores[1], [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(r.colores[b], [0.0, 1.0, 0.0, 1.0]);
     }
 }

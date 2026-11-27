@@ -29,8 +29,8 @@ cbuffer Camara { float4 transform; float4 caja; float4 extra; };
 cbuffer Racimos {
   float4 forma;           // alto de una celda (de punta a punta), su ancho, el radio de sus esquinas, 0
   float4 cuenta;          // celdas, racimos, 0, 0
-  float4 colores[16];     // el de cada racimo : rgba
-  uint4 racimos[16];      // la primera celda de cada racimo y cuántas
+  float4 colores[128];    // el de cada racimo : rgba
+  uint4 racimos[128];     // la primera celda de cada racimo y cuántas
   float4 celdas[512];     // cada celda : su centro (x, y, mundo), su racimo, 0
 };
 struct Salida { float4 Position : SV_POSITION; float2 Local : TEXCOORD0; nointerpolation float4 Color : COLOR0; };

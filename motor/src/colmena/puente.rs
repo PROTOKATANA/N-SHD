@@ -144,9 +144,9 @@ mod ffi {
         /// Celdas, racimos, 0, 0.
         cuenta: [f32; 4],
         /// El color de cada racimo: rgba, de 0 a 1.
-        colores: [[f32; 4]; 16],
+        colores: [[f32; 4]; 128],
         /// La primera celda de cada racimo y cuántas: inicio, cuantas, 0, 0.
-        racimos: [[u32; 4]; 16],
+        racimos: [[u32; 4]; 128],
         /// Cada celda: su centro (x, y), su racimo, 0.
         celdas: [[f32; 4]; 512],
     }
@@ -262,8 +262,11 @@ const _: () = assert!(size_of::<CamaraGpu>() == 48);
 const _: () = assert!(size_of::<GotaGpu>() == 6 * 16 + 32 * 16 + 4 * 16 + 2 * 16 + 32 * 16 + 2 * 16);
 const _: () = assert!(size_of::<LiquidoGpu>() == 48 + 256 * 16 * 3 + 1024 * 4 + 24544 * 2 + 16);
 const _: () = assert!(size_of::<LiquidoGpu>() <= 65536, "un cbuffer mide como mucho 64 KiB");
-const _: () = assert!(size_of::<RacimosGpu>() == 32 + 16 * 16 * 2 + 512 * 16);
-const _: () = assert!(MAX_RACIMOS == 16 && super::racimo::MAX_CELDAS == 512, "los del cbuffer");
+const _: () = assert!(size_of::<RacimosGpu>() == 32 + 128 * 16 * 2 + 512 * 16);
+const _: () = assert!(
+    MAX_RACIMOS == 128 && super::racimo::MAX_CELDAS == 512,
+    "los del cbuffer"
+);
 
 impl LiquidoGpu {
     /// A ceros, en el montón: mide casi 64 KiB. `[T; 256]` no tiene `Default`.
@@ -288,8 +291,8 @@ impl RacimosGpu {
         Box::new(Self {
             forma: [0.0; 4],
             cuenta: [0.0; 4],
-            colores: [[0.0; 4]; 16],
-            racimos: [[0; 4]; 16],
+            colores: [[0.0; 4]; 128],
+            racimos: [[0; 4]; 128],
             celdas: [[0.0; 4]; 512],
         })
     }
