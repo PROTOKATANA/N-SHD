@@ -48,3 +48,10 @@
   a 8 ms); con 6, de 133 a 59 µs. Lo vigila un golden bit a bit de la colmena (`golden.rs`: posiciones, piezas y los
   cbuffers del líquido, la cámara y los racimos) y `examples/banco_colmena.rs` lo mide. Las imágenes del visor,
   idénticas byte a byte.
+- El líquido de la colmena, más barato en la GPU con la misma imagen byte a byte: en el *pixel shader*, los nodos y
+  los enlaces de cada celda de la rejilla en dos bucles, la distancia a la gota de un nodo reutilizada entre las piezas
+  del píxel, sin la distancia aparte de los tubos y con ramas que la *wave* toma igual; en el anfitrión, solo se sube la
+  parte usada de `LiquidoGpu` y `RacimosGpu`, y «Racimos» como variable MUTABLE sin búferes dinámicos. Con 128 racimos a
+  1920 × 1080 en una GTX 1070, el fotograma de GPU de 4,63 a 3,65 ms (p50); con 6 y 12 racimos, un 12 % menos; grabarlo
+  en la CPU, de un 15 a un 37 % menos. Las suposiciones sobre cómo rellena Rust el cbuffer, con `static_assert` y
+  comentadas. Volcados del visor de ocho escenas, idénticos.

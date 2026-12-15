@@ -1,5 +1,9 @@
 # include "pasada_racimos.h"
 
+# include <algorithm>
+
+# include <cstddef>
+
 # include <string>
 
 # include "PipelineState.h"
@@ -115,7 +119,7 @@ struct PasadaRacimos :: Pipelines {
 
 			{ SHADER_TYPE_VERTEX | SHADER_TYPE_PIXEL , "Camara" , SHADER_RESOURCE_VARIABLE_TYPE_STATIC } ,
 
-			{ SHADER_TYPE_VERTEX | SHADER_TYPE_PIXEL , "Racimos" , SHADER_RESOURCE_VARIABLE_TYPE_STATIC }
+			{ SHADER_TYPE_VERTEX | SHADER_TYPE_PIXEL , "Racimos" , SHADER_RESOURCE_VARIABLE_TYPE_STATIC , SHADER_VARIABLE_FLAG_NO_DYNAMIC_BUFFERS }
 
 		} ;
 
@@ -179,7 +183,11 @@ void PasadaRacimos :: subir(IDeviceContext * ctx , const Fotograma & f) {
 
 	if (!hay_) { racimos_.cuenta[0] = 0 ; }
 
-	ctx->UpdateBuffer(pipes_->uniforme , 0 , sizeof(racimos_) , &racimos_ , RESOURCE_STATE_TRANSITION_MODE_TRANSITION) ;
+	const std :: size_t usadas = hay_ ? std :: min<std :: size_t>(static_cast<std :: size_t>(racimos_.cuenta[0]) , racimos_.celdas.size()) : 0 ;
+
+	const std :: size_t bytes = offsetof(RacimosGpu , celdas) + usadas * sizeof(racimos_.celdas[0]) ;
+
+	ctx->UpdateBuffer(pipes_->uniforme , 0 , bytes , &racimos_ , RESOURCE_STATE_TRANSITION_MODE_TRANSITION) ;
 
 }
 

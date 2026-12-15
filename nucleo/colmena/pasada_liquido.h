@@ -1,5 +1,7 @@
 # pragma once
 
+# include <array>
+
 # include <memory>
 
 # include <string>
@@ -54,6 +56,14 @@ private:
 	// el cbuffer de los racimos que tiene atado el pintado
 
 	Diligent :: IBuffer * atado_ = nullptr ;
+
+	// último campo `anillo` subido al cbuffer de GPU, para evitar subir `indices` sin usar si no cambió
+
+	std :: array<float , 4> ultimo_anillo_{} ;
+
+	// true si `ultimo_anillo_` ya está subido en el cbuffer actual de GPU
+
+	bool anillo_subido_ = false ;
 
 	bool hay_ = false ;
 
