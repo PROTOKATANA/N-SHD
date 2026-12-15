@@ -17,10 +17,10 @@ use super::super::racimo::MAX_RACIMOS;
 use super::super::racimo::{ANCHO, CELDA, centros};
 use super::{FORMA, MAX_NODOS, mayor, menor};
 
-/// Lo que se ensancha la burbuja sobre sus celdas pegadas y su anillo, en mundo: lo que la celda
-/// dibujada de una gelatina puede pasar de sus vértices, al ajustarles una deformación lineal en lo
-/// más aplastado (gelatina.rs). Con ella, la burbuja no sale de la vista, y un canal no pasa sin
-/// absorberse por una burbuja que apenas toca.
+/// Lo que se ensancha la burbuja sobre sus celdas pegadas y su anillo, en mundo: más que lo que
+/// abulta, en las muescas entre las puntas de las celdas del borde, la unión suave de sus celdas en
+/// el shader. Con ella, la burbuja no sale de la vista, y un canal no pasa sin absorberse por una
+/// burbuja que apenas toca.
 pub const HOLGURA_BURBUJA: f32 = 2.0;
 
 /// Distancia de `p` al segmento de `a` a `b`, y dónde cae en él (0 en `a`, 1 en `b`).

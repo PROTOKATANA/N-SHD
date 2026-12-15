@@ -1,10 +1,8 @@
-//! La lógica de los shaders de la colmena: racimos de hexágonos, cada uno una gelatina envuelta en su
-//! burbuja, unidos por canales de líquido:
+//! La lógica de los shaders de la colmena: racimos de hexágonos, cada uno envuelto en su burbuja,
+//! unidos por canales de líquido:
 //!
 //! - [`camara`]: el cbuffer que comparten las pasadas, y la vista.
-//! - [`racimo`]: la forma de cada racimo y el cbuffer de sus celdas, deformadas con su gelatina.
-//! - [`gelatina`]: el cuerpo blando de cada racimo (shape matching): se aplasta al chocar, tiembla al
-//!   moverlo y en reposo vuelve a su forma.
+//! - [`racimo`]: la forma de cada racimo y el cbuffer de sus celdas.
 //! - [`liquido`]: las burbujas y los canales como un líquido, con su red y su rejilla de culling.
 //! - [`union`] y [`choque`]: los racimos se atraen, encajan como piezas y no se superponen.
 //!
@@ -12,7 +10,6 @@
 
 pub mod camara;
 pub mod choque;
-pub mod gelatina;
 pub mod liquido;
 pub mod puente;
 pub mod racimo;

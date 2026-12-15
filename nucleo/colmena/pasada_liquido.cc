@@ -51,14 +51,13 @@ cbuffer Liquido {
   uint4 indices[3068];    // dos elementos de 16 bits por uint: nodo i, o enlace nodos + e
   float4 anillo;          // lo que asoma el anillo alrededor de cada gota (radios), 0, 0, 0
 };
-// el de la pasada de los racimos (RacimosGpu) : sus celdas, deformadas con su gelatina
+// el de la pasada de los racimos (RacimosGpu) : sus celdas
 cbuffer Racimos {
   float4 r_forma;         // alto de una celda, su ancho, el radio de sus esquinas, la apotema pegada
   float4 r_cuenta;        // celdas, racimos, 0, 0
   float4 r_colores[128];
   uint4 r_racimos[128];   // la primera celda de cada racimo y cuántas
   float4 r_celdas[512];   // cada celda : su centro (x, y, mundo), su racimo, 0
-  float4 r_lineales[512]; // cada celda : su deformación lineal, por filas
 };
 struct Entrada { float4 Position : SV_POSITION; float2 Mundo : TEXCOORD0; };
 
@@ -82,24 +81,18 @@ float smin(float a, float b, float k, out float h) {
   return min(a, b) - m * m * k * 0.25;
 }
 
-// La distancia a un hexágono deformado (convexo, sus seis vértices en orden), negativa dentro :
-// la del lado más cercano; dentro, si queda a la izquierda de todos
-float hexagono_deformado(float2 p, float2 v[6]) {
-  float d = 1e18;
-  bool dentro = true;
-  [unroll] for (uint k = 0u; k < 6u; ++k) {
-    float2 a = v[k];
-    float2 e = v[(k + 1u) % 6u] - a;
-    float2 w = p - a;
-    float2 b = w - e * saturate(dot(w, e) / max(dot(e, e), 1e-12));
-    d = min(d, dot(b, b));
-    dentro = dentro && (e.x * w.y - e.y * w.x) >= 0.0;
-  }
-  return dentro ? -sqrt(d) : sqrt(d);
+// La distancia exacta a un hexágono con la punta arriba, de la apotema dada, centrado en el origen,
+// negativa dentro (la de la pasada de los racimos, sin redondear las esquinas)
+float hexagono_punta(float2 p, float apotema) {
+  const float3 k = float3(-0.866025404, 0.5, 0.577350269);
+  p = abs(p.yx);
+  p -= 2.0 * min(dot(k.xy, p), 0.0) * k.xy;
+  p -= float2(clamp(p.x, -k.z * apotema, k.z * apotema), apotema);
+  return length(p) * sign(p.y);
 }
 
 // La burbuja de un nodo, negativa dentro. La de un racimo (colores.a, su radio) son sus celdas
-// pegadas a sus vecinas, deformadas con su gelatina, crecidas lo que asoma su anillo (Katana,
+// pegadas a sus vecinas, crecidas lo que asoma su anillo (Katana,
 // 2026-12-06) : su distancia exacta, sin rejillas, sin partículas y sin bultos. Las celdas se unen
 // con la smin cúbica, de una apotema : rellena las muescas entre las puntas de las del borde, y la
 // burbuja va en curva de una a otra, sin esquinas. Solo abulta en esas muescas, y menos que la
@@ -111,23 +104,14 @@ float gota_nodo(float2 p, uint e) {
     uint4 rac = r_racimos[e];
     float apotema = r_forma.w;
     float k = apotema;
-    // lo más lejos que llega un vértice de una celda desde su centro, con la deformación acotada
-    // (determinante de 0,3 a 3) : su punta por la mayor escala de la celda
+    // lo más lejos que llega un vértice de una celda desde su centro : su punta
     float punta = apotema * 1.1547005;
     float d = 1e9;
     for (uint c = rac.x; c < rac.x + rac.y; ++c) {
-      float2 centro = r_celdas[c].xy;
-      float4 l = r_lineales[c];
-      float escala = sqrt(dot(l, l));
-      if (length(p - centro) - punta * escala > d + k) continue;
-      float2 v[6];
-      [unroll] for (uint j = 0u; j < 6u; ++j) {
-        float ang = radians(30.0 + 60.0 * float(j));
-        float2 q = punta * float2(cos(ang), sin(ang));
-        v[j] = centro + float2(dot(l.xy, q), dot(l.zw, q));
-      }
+      float2 q = p - r_celdas[c].xy;
+      if (length(q) - punta > d + k) continue;
       float h;
-      d = smin3(hexagono_deformado(p, v), d, k, h);
+      d = smin3(hexagono_punta(q, apotema), d, k, h);
     }
     return d - anillo.x * r;
   }

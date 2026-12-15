@@ -1008,12 +1008,12 @@ private:
 
 } ;
 
-// La colmena : un racimo de hexágonos por nodo, cada uno una gelatina envuelta en su burbuja, unidos
+// La colmena : un racimo de hexágonos por nodo, cada uno envuelto en su burbuja, unidos
 // en cadena por los canales del líquido (nucleo/colmena). Arrastrar mueve cualquier racimo, sin salir de la
-// ventana más de lo que se puede aplastar. SHD_COLMENA_CELDAS=<n,n,...>, las celdas de cada nodo, de
+// ventana. SHD_COLMENA_CELDAS=<n,n,...>, las celdas de cada nodo, de
 // serie 5,3,10,7,2,4; con SHD_NODOS_GUION, dan vueltas solas y el primero va y viene contra el borde
 // derecho, para medir con SHD_BANCO_GPU. Los racimos se atraen y encajan (union) y no se superponen
-// (choque); la gelatina de cada uno se aplasta contra los bordes. Con SHD_NODOS_GUION=choque, el ratón lleva un racimo contra otro
+// (choque). Con SHD_NODOS_GUION=choque, el ratón lleva un racimo contra otro
 
 class EscenaColmena final : public Escena {
 
@@ -1021,14 +1021,10 @@ public:
 
 	explicit EscenaColmena(const shd :: Gpu & gpu) : gpu_(gpu) , celdas_(celdas_de_entorno()) , racimos_(static_cast<std :: uint32_t>(celdas_.size())) {
 
-		const char * fps = std :: getenv("SHD_NODOS_FPS") ;
+		auto los_racimos = std :: make_unique<shd :: colmena :: PasadaRacimos>() ;
 
-		shd :: Reloj reloj = std :: getenv("AGUJERO_RELOJ") ? shd :: reloj_de_pasos(1.0 / (fps ? std :: atof(fps) : 60.0)) : shd :: reloj_monotono() ;
-
-		auto los_racimos = std :: make_unique<shd :: colmena :: PasadaRacimos>(std :: move(reloj)) ;
-
-		// el líquido envuelve cada racimo en su burbuja, con sus celdas deformadas : las lee del
-		// cbuffer de los racimos, que se pintan encima
+		// el líquido envuelve cada racimo en su burbuja, con sus celdas : las lee del cbuffer de los
+		// racimos, que se pintan encima
 
 		pasadas_.push_back(std :: make_unique<shd :: colmena :: PasadaLiquido>(* los_racimos , !std :: getenv("SHD_SIN_REJILLA"))) ;
 
@@ -1293,7 +1289,7 @@ private:
 	const bool guion_choque_ = guion_ && std :: strcmp(std :: getenv("SHD_NODOS_GUION") , "choque") == 0 ;
 
 	// SHD_NODOS_GUION=borde : el ratón lleva el primero más allá del borde derecho, lo tiene ahí
-	// aplastado y lo suelta (como choque, pero contra la vista)
+	// y lo suelta (como choque, pero contra la vista)
 
 	const bool guion_borde_ = guion_ && std :: strcmp(std :: getenv("SHD_NODOS_GUION") , "borde") == 0 ;
 
@@ -1421,7 +1417,8 @@ private:
 
 	}
 
-	// Arrastrar mueve el racimo, sin salir de la ventana más de lo que se puede aplastar
+	// Arrastrar mueve el racimo, con su centro dentro de la ventana : la unión mete después sus
+	// celdas enteras
 
 	void agarrar(std :: uint32_t ancho , std :: uint32_t alto , const Raton & raton) {
 

@@ -79,8 +79,8 @@ mod ffi {
         anillo: [f32; 4],
     }
 
-    /// El cbuffer «Racimos»: los hexágonos de todos los nodos, en mundo, deformados con su gelatina
-    /// (`gelatina`). Lo leen la pintura de los racimos y el líquido, que los envuelve en su burbuja.
+    /// El cbuffer «Racimos»: los hexágonos de todos los nodos, en mundo. Lo leen la pintura de los
+    /// racimos y el líquido, que los envuelve en su burbuja.
     struct RacimosGpu {
         /// El alto de una celda (de punta a punta), su ancho, el radio de sus esquinas y la apotema de
         /// una celda pegada a sus vecinas (la de la burbuja).
@@ -93,8 +93,6 @@ mod ffi {
         racimos: [[u32; 4]; 128],
         /// Cada celda: su centro (x, y), su racimo, 0.
         celdas: [[f32; 4]; 512],
-        /// Cada celda: su deformación lineal, por filas (a00, a01, a10, a11); en reposo, la identidad.
-        lineales: [[f32; 4]; 512],
     }
 
     extern "Rust" {
@@ -116,20 +114,14 @@ mod ffi {
             con_rejilla: bool,
         ) -> bool;
 
-        /// La gelatina de cada racimo, de un fotograma al siguiente.
+        /// Lo que guardan los racimos de un fotograma al siguiente: las celdas de cada forma.
         type EstadoRacimos;
 
         fn estado_racimos() -> Box<EstadoRacimos>;
 
-        /// Simula la gelatina de cada racimo hasta `ahora` (segundos de un reloj monótono) y rellena
-        /// `racimos` con sus hexágonos deformados. False si no hay ninguno.
-        fn rellenar(
-            self: &mut EstadoRacimos,
-            escena: &Escena,
-            nodos: &[Nodo],
-            ahora: f64,
-            racimos: &mut RacimosGpu,
-        ) -> bool;
+        /// Rellena `racimos` con los hexágonos de cada nodo, alrededor de él. False si no hay
+        /// ninguno.
+        fn rellenar(self: &mut EstadoRacimos, escena: &Escena, nodos: &[Nodo], racimos: &mut RacimosGpu) -> bool;
 
         /// Lo que cubre un racimo de `celdas` desde su centro (mundo): hasta la punta más lejana.
         fn radio_racimo(celdas: u32) -> f32;
@@ -192,7 +184,7 @@ fn max_racimos() -> u32 {
 const _: () = assert!(size_of::<CamaraGpu>() == 48);
 const _: () = assert!(size_of::<LiquidoGpu>() == 48 + 256 * 16 * 3 + 1024 * 4 + 24544 * 2 + 16);
 const _: () = assert!(size_of::<LiquidoGpu>() <= 65536, "un cbuffer mide como mucho 64 KiB");
-const _: () = assert!(size_of::<RacimosGpu>() == 32 + 128 * 16 * 2 + 512 * 16 * 2);
+const _: () = assert!(size_of::<RacimosGpu>() == 32 + 128 * 16 * 2 + 512 * 16);
 const _: () = assert!(
     MAX_RACIMOS == 128 && super::racimo::MAX_CELDAS == 512,
     "los del cbuffer"
@@ -224,7 +216,6 @@ impl RacimosGpu {
             colores: [[0.0; 4]; 128],
             racimos: [[0; 4]; 128],
             celdas: [[0.0; 4]; 512],
-            lineales: [[0.0; 4]; 512],
         })
     }
 }

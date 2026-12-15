@@ -72,11 +72,6 @@ public:
 
 	virtual void dibujar(Diligent :: IDeviceContext * ctx , const Fotograma & f) = 0 ;
 
-	// Lo que dibuja se mueve solo (el vórtice) : hay que redibujar en cada
-	// fotograma aunque la escena no cambie
-
-	virtual bool animada(const Escena &) const { return false ; }
-
 	// Para los bancos y los registros
 
 	virtual const char * nombre() const = 0 ;

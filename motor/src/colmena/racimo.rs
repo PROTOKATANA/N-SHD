@@ -5,14 +5,16 @@
 //! punta arriba.
 //!
 //! Aquí, la forma (`forma_colmena`), dónde cae cada celda alrededor del centro de su nodo, que es su
-//! centro de masa (`centros`), y el cbuffer `RacimosGpu` que lee la pintura de los racimos.
+//! centro de masa (`centros`), y el cbuffer `RacimosGpu` que lee la pintura de los racimos. Los
+//! racimos son rígidos: cada celda, un hexágono fijo alrededor de su nodo.
+
+use std::collections::HashMap;
 
 use super::color_rgba;
-use super::gelatina::{Gelatinas, apotema_pegada};
 use super::puente::{Escena, Nodo, RacimosGpu};
 
 /// Racimos que caben en el cbuffer de los racimos (Katana, 2026-11-27: 128, para que quepan los
-/// grupos de pestañas de CORTEX). Todos con su gelatina.
+/// grupos de pestañas de CORTEX).
 pub const MAX_RACIMOS: usize = 128;
 
 /// Celdas que caben en el cbuffer, entre todos los racimos.
@@ -37,6 +39,12 @@ pub const CELDA: MedidasCelda = MedidasCelda {
 
 /// √3 / 2: el ancho de una celda con la punta arriba, en altos.
 pub const ANCHO: f32 = 0.866_025_4;
+
+/// La apotema de una celda pegada a sus vecinas (con la mitad de la separación a cada lado): la de
+/// la burbuja, que envuelve el racimo sin muescas entre sus celdas.
+pub fn apotema_pegada(factor: f32) -> f32 {
+    (CELDA.alto * ANCHO + CELDA.separacion) * 0.5 * factor
+}
 
 /// Una forma de colmena: sus filas de arriba abajo, cuántas celdas tiene cada una y dónde empieza,
 /// en pasos de celda (de medio en medio: cada fila va corrida media celda de la de encima).
@@ -182,10 +190,10 @@ pub fn radio_racimo(celdas: u32) -> f32 {
     (celdas as f32 * paso_x * paso_y / std::f32::consts::PI).sqrt()
 }
 
-/// La gelatina de cada racimo, de un fotograma al siguiente (`gelatina`).
+/// Lo que guardan los racimos de un fotograma al siguiente: las celdas de cada forma ya tejidas.
 #[derive(Debug, Default)]
 pub struct EstadoRacimos {
-    gelatinas: Gelatinas,
+    formas: HashMap<u32, Vec<[f32; 2]>>,
 }
 
 /// Ver el puente.
@@ -195,7 +203,7 @@ pub fn estado_racimos() -> Box<EstadoRacimos> {
 
 impl EstadoRacimos {
     /// Ver el puente.
-    pub fn rellenar(&mut self, escena: &Escena, nodos: &[Nodo], ahora: f64, r: &mut RacimosGpu) -> bool {
+    pub fn rellenar(&mut self, escena: &Escena, nodos: &[Nodo], r: &mut RacimosGpu) -> bool {
         let factor = if escena.factor_radio > 0.0 {
             escena.factor_radio
         } else {
@@ -204,21 +212,21 @@ impl EstadoRacimos {
         let alto = CELDA.alto * factor;
         r.forma = [alto, alto * ANCHO, CELDA.esquina * factor, apotema_pegada(factor)];
         let cuantos = (escena.cuenta_nodos as usize).min(nodos.len()).min(MAX_RACIMOS);
-        let escena = Escena {
-            cuenta_nodos: cuantos as u32,
-            ..*escena
-        };
-        let deformadas = self.gelatinas.avanzar(&escena, nodos, ahora);
         let mut usadas = 0;
-        for (i, (n, d)) in nodos.iter().zip(&deformadas).enumerate() {
-            let celdas = d.as_ref().map_or(0, |d| d.centros.len().min(MAX_CELDAS - usadas));
+        for (i, n) in nodos[..cuantos].iter().enumerate() {
+            let bien = n.celdas > 0 && n.x.is_finite() && n.y.is_finite();
+            let forma: &[[f32; 2]] = if bien {
+                self.formas
+                    .entry(n.celdas)
+                    .or_insert_with(|| centros(n.celdas, CELDA.alto, CELDA.separacion))
+            } else {
+                &[]
+            };
+            let celdas = forma.len().min(MAX_CELDAS - usadas);
             r.racimos[i] = [usadas as u32, celdas as u32, 0, 0];
             r.colores[i] = color_rgba(n.rgba);
-            if let Some(d) = d {
-                for (k, (c, l)) in d.centros.iter().zip(&d.lineales).take(celdas).enumerate() {
-                    r.celdas[usadas + k] = [c[0], c[1], i as f32, 0.0];
-                    r.lineales[usadas + k] = [l[0][0], l[0][1], l[1][0], l[1][1]];
-                }
+            for (k, c) in forma[..celdas].iter().enumerate() {
+                r.celdas[usadas + k] = [n.x + c[0] * factor, n.y + c[1] * factor, i as f32, 0.0];
             }
             usadas += celdas;
         }
@@ -301,8 +309,8 @@ mod tests {
         );
     }
 
-    /// Los racimos van seguidos en el cbuffer, cada uno con sus celdas y su color, y en reposo sin
-    /// deformar; un nodo sin celdas no ocupa ninguna.
+    /// Los racimos van seguidos en el cbuffer, cada uno con sus celdas alrededor de su nodo y su
+    /// color; un nodo sin celdas no ocupa ninguna.
     #[test]
     fn rellena_los_racimos_seguidos() {
         let nodo = |x: f32, rgba: u32, celdas: u32| Nodo {
@@ -325,8 +333,8 @@ mod tests {
         };
         let mut r = RacimosGpu::vacio();
         let mut estado = EstadoRacimos::default();
-        assert!(estado.rellenar(&e, &nodos, 0.0, &mut r));
-        assert!(estado.rellenar(&e, &nodos, 0.5, &mut r));
+        assert!(estado.rellenar(&e, &nodos, &mut r));
+        assert!(estado.rellenar(&e, &nodos, &mut r));
         assert_eq!(r.cuenta, [8.0, 3.0, 0.0, 0.0]);
         assert_eq!(
             (r.racimos[0], r.racimos[1], r.racimos[2]),
@@ -335,8 +343,9 @@ mod tests {
         assert_eq!(r.celdas[5][2], 2.0, "su racimo");
         assert!(r.celdas[5][0] > 350.0, "junto a su nodo");
         assert_eq!(r.colores[2], [0.0, 1.0, 0.0, 1.0]);
-        for l in &r.lineales[..8] {
-            assert!((l[0] - 1.0).abs() < 1e-4 && (l[3] - 1.0).abs() < 1e-4 && l[1].abs() < 1e-4 && l[2].abs() < 1e-4);
+        // rígidos: cada celda, en su sitio de la forma, alrededor de su nodo
+        for (k, c) in centros(3, CELDA.alto, CELDA.separacion).iter().enumerate() {
+            assert_eq!(r.celdas[5 + k], [400.0 + c[0], c[1], 2.0, 0.0]);
         }
     }
 }

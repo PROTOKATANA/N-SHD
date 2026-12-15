@@ -16,10 +16,10 @@
 //! no se mete en lo que encuentra: se desliza por su borde y lo rodea ([`CEDE`]); y si lo encuentra
 //! de frente, sin nada que lo desvíe, va por su borde hacia el lado de donde quiere ir.
 //!
-//! Los bordes de la vista se cuentan desde la burbuja de cada racimo (su gota con su anillo), no
+//! Los bordes de la vista se cuentan desde la burbuja de cada racimo (sus celdas con su anillo), no
 //! desde sus hexágonos: si no, la burbuja asomaba siempre por fuera (Katana, 2026-12-05). Arrastrando,
-//! el racimo puede ir contra el borde y su gota se aplasta; al soltarlo, retrocede hasta que su
-//! burbuja cabe, para no quedarse aplastado ([`RETIRADA`]).
+//! el racimo puede ir contra el borde con la burbuja asomando; al soltarlo, retrocede hasta que su
+//! burbuja cabe ([`RETIRADA`]).
 
 use std::collections::HashMap;
 
@@ -438,7 +438,7 @@ fn hacia_dentro(c: [f32; 4], v: [f32; 4]) -> [f32; 2] {
 
 /// Las piezas que no se arrastran y cuya burbuja asoma por un borde de la vista `v`, hacia dentro:
 /// la parte de lo que les falta que toca en `dt` segundos ([`RETIRADA`]), o todo si es poco. Así lo
-/// que se suelta contra un borde retrocede y su gota deja de aplastarse. Devuelve si movió alguna.
+/// que se suelta contra un borde retrocede hasta que su burbuja cabe. Devuelve si movió alguna.
 fn retirar(
     nodos: &mut [Nodo],
     cajas: &[Option<[f32; 4]>],
@@ -602,12 +602,10 @@ mod tests {
     }
 
     /// Arrastrado a través de otro, a cualquier velocidad y de frente o de lado, con la unión
-    /// recolocándolo de encaje en encaje: lo rodea. En ningún fotograma se superponen, ni sus nodos
-    /// ni lo que se dibuja de ellos (la gelatina de cada uno); el otro no se mueve, y el arrastrado
-    /// acaba al otro lado, donde lo lleva el ratón.
+    /// recolocándolo de encaje en encaje: lo rodea. En ningún fotograma se superponen; el otro no se
+    /// mueve, y el arrastrado acaba al otro lado, donde lo lleva el ratón.
     #[test]
     fn arrastrado_a_traves_de_otro_lo_rodea() {
-        use super::super::gelatina::Gelatinas;
         use super::super::union::union_racimos;
         let e = Escena {
             escala: 1.0,
@@ -617,41 +615,10 @@ mod tests {
             alto: 1000,
             ..Escena::default()
         };
-        // lo que se meten dos celdas dibujadas (de lado a lado, alto · ancho; con las esquinas
-        // redondeadas, menos): el menor solape por los ejes de sus lados
-        let poligono = |c: [f32; 2], l: &[[f32; 2]; 2]| -> Vec<[f32; 2]> {
-            (0..6)
-                .map(|k| {
-                    let a = (30.0 + 60.0 * k as f32).to_radians();
-                    let q = [CELDA.alto * 0.5 * a.cos(), CELDA.alto * 0.5 * a.sin()];
-                    [
-                        c[0] + l[0][0] * q[0] + l[0][1] * q[1],
-                        c[1] + l[1][0] * q[0] + l[1][1] * q[1],
-                    ]
-                })
-                .collect()
-        };
-        let solape = |a: &[[f32; 2]], b: &[[f32; 2]]| {
-            let mut m = f32::MAX;
-            for p in [a, b] {
-                for k in 0..6 {
-                    let e = [p[(k + 1) % 6][0] - p[k][0], p[(k + 1) % 6][1] - p[k][1]];
-                    let n = [-e[1], e[0]];
-                    let pr = |q: &[[f32; 2]]| {
-                        q.iter()
-                            .map(|v| (v[0] * n[0] + v[1] * n[1]) / n[0].hypot(n[1]))
-                            .fold((f32::MAX, f32::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)))
-                    };
-                    let ((a0, a1), (b0, b1)) = (pr(a), pr(b));
-                    m = m.min(a1.min(b1) - a0.max(b0));
-                }
-            }
-            m
-        };
         for v in [100.0_f32, 400.0, 1000.0] {
             for y in [0.0, 15.0, 40.0] {
                 let mut nodos = [nodo(-300.0, y, 7), nodo(0.0, 0.0, 10)];
-                let (mut u, mut c, mut g) = (union_racimos(), ChoqueRacimos::default(), Gelatinas::default());
+                let (mut u, mut c) = (union_racimos(), ChoqueRacimos::default());
                 let dt: f32 = 1.0 / 60.0;
                 let mut raton: f32 = -300.0;
                 let mut t: f32 = 0.0;
@@ -662,16 +629,6 @@ mod tests {
                     let piezas = u.piezas(2);
                     c.separar(&e, &mut nodos, 1, &piezas, dt);
                     assert!(sin_superponerse(&nodos), "v {v} y {y} t {t}");
-                    let d = g.avanzar(&e, &nodos, f64::from(t));
-                    let (Some(a), Some(b)) = (&d[0], &d[1]) else {
-                        panic!("con celdas")
-                    };
-                    for (ca, la) in a.centros.iter().zip(&a.lineales) {
-                        for (cb, lb) in b.centros.iter().zip(&b.lineales) {
-                            let s = solape(&poligono(*ca, la), &poligono(*cb, lb));
-                            assert!(s < 1.0, "v {v} y {y} t {t}: lo dibujado se mete {s}");
-                        }
-                    }
                     t += dt;
                 }
                 assert_eq!((nodos[1].x, nodos[1].y), (0.0, 0.0), "el otro no se mueve");
@@ -748,7 +705,7 @@ mod tests {
     }
 
     /// Lo que se suelta contra un borde retrocede poco a poco, sin saltar, hasta que su burbuja (no
-    /// solo sus hexágonos) cabe en la vista: su gota deja de aplastarse.
+    /// solo sus hexágonos) cabe en la vista.
     #[test]
     fn al_soltarlo_contra_el_borde_retrocede_hasta_que_su_burbuja_cabe() {
         let e = con_vista(1);
@@ -773,7 +730,7 @@ mod tests {
         assert_eq!(nodos[0].x, x);
     }
 
-    /// Mientras se arrastra, contra el borde se queda: es su gota la que se aplasta.
+    /// Mientras se arrastra, contra el borde se queda, con la burbuja asomando.
     #[test]
     fn arrastrado_contra_el_borde_no_retrocede() {
         let e = con_vista(1);

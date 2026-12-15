@@ -15,14 +15,14 @@ namespace shd :: colmena {
 // (smin polinómica) de una burbuja por racimo y un tubo por canal, evaluado en
 // un quad que cubre la caja de la escena. El color se mezcla con el mismo factor
 // de la smin : cada cuello pasa del color del canal al de la burbuja. La burbuja
-// de cada racimo son sus celdas deformadas con su gelatina, crecidas lo que asoma
-// su anillo : las lee del cbuffer de la pasada de los racimos
+// de cada racimo son sus celdas, crecidas lo que asoma su anillo : las lee del
+// cbuffer de la pasada de los racimos
 
 class PasadaLiquido : public Pasada {
 
 public:
 
-	// `racimos`, la pasada que deforma las celdas : no es suya, quien la crea la mantiene viva
+	// `racimos`, la pasada que rellena las celdas : no es suya, quien la crea la mantiene viva
 	// mientras viva esta, y va después (se pinta encima, y su cbuffer se rellena al subir).
 	// `con_rejilla` en false : la lista completa en cada píxel, para comparar lo que se pinta con y
 	// sin rejilla
