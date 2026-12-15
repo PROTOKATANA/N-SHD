@@ -2,8 +2,9 @@
 //! (`EscenaColmena::avanzar` en visor/visor.cc): `unir`, `piezas`, `separar`, `piezas_vistas`,
 //! y después `rellenar_liquido` (en la cámara) y `EstadoRacimos::rellenar`, con vista y `dt` 1/60
 //! (el primer fotograma, 0, como en el visor). Cada fotograma se pliega en un FNV-1a de 64 bits
-//! sobre `to_bits()` de cada f32 y los enteros. Las constantes salen de la base f241346: si un
-//! cambio mueve un solo bit, la constante deja de coincidir y la prueba falla.
+//! sobre `to_bits()` de cada f32 y los enteros. Las constantes de los diez primeros escenarios
+//! salen de la base f241346 y las de los demás, de la base 6ea4cc1; las dos bases dan los mismos
+//! bits: si un cambio mueve un solo bit, la constante deja de coincidir y la prueba falla.
 
 use super::camara::camara_de;
 use super::choque::{ChoqueRacimos, choque_racimos};
@@ -400,4 +401,133 @@ fn golden_128_racimos() {
         sim.paso(None, None, false);
     }
     assert_eq!(sim.hash, 1776893619505064817, "golden 128");
+}
+
+/// Dos parejas de una celda con el factor cambiante: con una celda, los `pares` son el mismo a
+/// cualquier factor, así que solo el paso de la clave distingue un cálculo de otro.
+#[test]
+fn golden_factor_radio_una_celda() {
+    let paso = super::racimo::CELDA.alto * super::racimo::ANCHO + super::racimo::CELDA.separacion;
+    let nodos = vec![
+        nodo(0.0, 0.0, 1, 0),
+        nodo(2.45 * paso, 0.0, 1, 1),
+        nodo(-200.0, 100.0, 1, 2),
+        nodo(-200.0 + 2.45 * paso, 100.0, 1, 3),
+    ];
+    let mut sim = Sim::nueva(nodos, 900, 600);
+    sim.fijar_factor(0.5);
+    for _ in 0..40 {
+        sim.paso(None, None, false);
+    }
+    sim.fijar_factor(1.8);
+    for _ in 0..40 {
+        sim.paso(None, None, false);
+    }
+    sim.fijar_factor(1.0);
+    for _ in 0..40 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 16984157715104086483, "golden factor una celda");
+}
+
+/// Cuatro racimos de 19 celdas en un cuadrado: piezas grandes que se atraen y encajan.
+#[test]
+fn golden_piezas_grandes_se_atraen() {
+    let paso = super::racimo::CELDA.alto * super::racimo::ANCHO + super::racimo::CELDA.separacion;
+    let nodos = vec![
+        nodo(-3.0 * paso, 3.0 * paso, 19, 0),
+        nodo(3.0 * paso, 3.0 * paso, 19, 1),
+        nodo(3.0 * paso, -3.0 * paso, 19, 2),
+        nodo(-3.0 * paso, -3.0 * paso, 19, 3),
+    ];
+    let mut sim = Sim::nueva(nodos, 900, 600);
+    for _ in 0..180 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 17243536668822083016, "golden piezas grandes");
+}
+
+/// 128 racimos a 1920×1080 con uno arrastrado por encima de otros de la elipse hasta un cuarto
+/// de vuelta, y soltado: el arrastrado choca contra otros todo el camino.
+#[test]
+fn golden_128_arrastre_contra_otros() {
+    let patron = [1u32, 3, 5, 2, 4];
+    let celdas: Vec<u32> = (0..128).map(|i| patron[i % patron.len()]).collect();
+    let mut sim = Sim::nueva(colocados(&celdas, 1920, 1080), 1920, 1080);
+    let desde = [sim.nodos[0].x, sim.nodos[0].y];
+    let hasta = [sim.nodos[24].x, sim.nodos[24].y];
+    for f in 0..48 {
+        sim.paso(Some(0), Some(tramo(desde, hasta, f as f32 / 47.0)), false);
+    }
+    for _ in 0..12 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 9265075216860117628, "golden 128 arrastre");
+}
+
+/// Canales que rozan una burbuja ajena, pasan por dentro de otra y salen de piezas pegadas:
+/// el enlace de arriba roza la burbuja del medio, y los de los lados unen racimos cercanos.
+#[test]
+fn golden_canales_rozan_y_pasan() {
+    let nodos = vec![
+        nodo(-160.0, 0.0, 5, 0),
+        nodo(0.0, 22.0, 5, 1),
+        nodo(160.0, 0.0, 5, 2),
+        nodo(160.0, -95.0, 3, 3),
+        nodo(-160.0, -95.0, 3, 4),
+    ];
+    let mut sim = Sim::nueva(nodos, 900, 600);
+    sim.aristas = vec![0, 2, 2, 3, 3, 4, 4, 0];
+    for _ in 0..90 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 12951112759778688053, "golden canales");
+}
+
+/// Un racimo llevado contra otra pieza y tenido ahí pegado, sin soltarlo hasta el final. Al
+/// arrastrarlo sin Mayús, la unión lo encaja en la otra pieza, así que este escenario no vigila
+/// `Piezas::fuera`: eso lo vigila `golden_pegado_con_mayus`, donde el tramo sí sale de entre las
+/// dos burbujas.
+#[test]
+fn golden_pegado_a_otra_pieza() {
+    let nodos = vec![nodo(0.0, 0.0, 7, 0), nodo(160.0, 0.0, 5, 1), nodo(-160.0, 80.0, 3, 2)];
+    let mut sim = Sim::nueva(nodos, 900, 600);
+    sim.aristas = vec![1, 2, 2, 0];
+    let desde = [sim.nodos[1].x, sim.nodos[1].y];
+    for f in 0..30 {
+        sim.paso(Some(1), Some(tramo(desde, [58.0, 0.0], f as f32 / 29.0)), false);
+    }
+    for _ in 0..30 {
+        sim.paso(Some(1), Some([58.0, 0.0]), false);
+    }
+    for _ in 0..30 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 2585964942765639402, "golden pegado");
+}
+
+/// Cuatro racimos: el de 2 celdas va con Mayús hasta pegarse al de 7, tenido ahí y soltado. Con
+/// Mayús no se encaja en la otra pieza, y su tramo al de 4 sale de entre las dos burbujas: aquí
+/// `Piezas::fuera` sí decide qué se ve del tramo, y devolver el tramo entero cambia el hash.
+#[test]
+fn golden_pegado_con_mayus() {
+    let nodos = vec![
+        nodo(0.0, 0.0, 7, 0),
+        nodo(150.0, -60.0, 2, 1),
+        nodo(250.0, -13.7, 4, 2),
+        nodo(60.0, 150.0, 10, 3),
+    ];
+    let mut sim = Sim::nueva(nodos, 900, 600);
+    sim.aristas = vec![3, 0, 0, 1, 1, 2];
+    let desde = [sim.nodos[1].x, sim.nodos[1].y];
+    for f in 0..30 {
+        sim.paso(Some(1), Some(tramo(desde, [39.8, -9.8], f as f32 / 29.0)), true);
+    }
+    for _ in 0..30 {
+        sim.paso(Some(1), Some([39.8, -9.8]), true);
+    }
+    for _ in 0..30 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 8025857150800167297, "golden pegado con mayus");
 }

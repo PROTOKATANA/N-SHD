@@ -284,10 +284,54 @@ fn repasar(
 }
 
 /// Si `d` cae dentro del hexágono de apotema `paso` centrado en el origen (con la holgura).
+#[inline]
 pub(super) fn dentro(d: [f32; 2], paso: f32) -> bool {
     NORMALES
         .iter()
         .all(|n| n[0] * d[0] + n[1] * d[1] < paso - HOLGURA_CHOQUE)
+}
+
+/// El margen de la envolvente, en pasos: el vértice del hexágono de `dentro` queda a menos de
+/// 1,1547 pasos del centro, así que a más de este margen ningún par puede caer dentro.
+const MARGEN_ENVOLVENTE: f32 = 1.25;
+
+/// Si el centro del otro, a `lejos` de `en`, queda fuera de la envolvente, ningún par de celdas
+/// puede caer dentro del hexágono de `dentro`: por el triángulo, todo `d` de un par cumple
+/// `|d| >= |lejos| - radio_cs - radio_o`, y dentro exige `|d|` menor que la circunradio del
+/// hexágono, `(paso - 1e-3) / cos(30°) < paso * 1,1547 < paso * 1,25`. La demostración descuenta
+/// el redondeo de f32 al formar `en + c - nodo - q` frente a `en - nodo` (medio ulp de la
+/// coordenada, por 0,71): vale mientras ese error sea mucho menor que el margen
+/// `paso * (1,25 - 1,1547)`, es decir, con coordenadas por debajo de unas 2^25 unidades de mundo
+/// a factor 1 (el límite escala con el paso, y por tanto con el factor). Más lejos, un par justo
+/// en un vértice podría rechazarse sin serlo; allí hay que caer al cálculo par a par.
+#[inline]
+pub(super) fn fuera_de_envolvente(lejos: [f32; 2], radio_cs: f32, radio_o: f32, paso: f32) -> bool {
+    let umbral = radio_cs + radio_o + paso * MARGEN_ENVOLVENTE;
+    lejos[0] * lejos[0] + lejos[1] * lejos[1] > umbral * umbral
+}
+
+/// El rechazo por par de celdas, con su umbral ya calculado una vez: se calcula con
+/// `RechazoPar::de(paso)` y cada par se prueba con `RechazoPar::dentro`, que da lo mismo que
+/// `dentro` solo, sin mirar las seis caras cuando el par queda lejos.
+pub(super) struct RechazoPar {
+    paso: f32,
+    lejos2: f32,
+}
+
+impl RechazoPar {
+    pub(super) fn de(paso: f32) -> Self {
+        let lejos = MARGEN_ENVOLVENTE * paso;
+        RechazoPar {
+            paso,
+            lejos2: lejos * lejos,
+        }
+    }
+
+    /// Si las dos celdas de un par, a `d` la una de la otra, se solapan.
+    #[inline]
+    pub(super) fn dentro(&self, d: [f32; 2]) -> bool {
+        d[0] * d[0] + d[1] * d[1] <= self.lejos2 && dentro(d, self.paso)
+    }
 }
 
 /// Direcciones en que se prueba a apartar dos racimos: de 15 en 15 grados.
@@ -300,7 +344,16 @@ const DIRECCIONES: usize = 24;
 /// es lo justo: en cada dirección, de hexágono en hexágono hasta quedar fuera de todos, y la más
 /// corta. A igualdad, la que más se aleja en la dirección de `p`, para que no salte de lado
 fn salida(p: [f32; 2], pares: &[[f32; 2]], paso: f32) -> Option<(f32, [f32; 2])> {
-    let metido = |s: [f32; 2]| pares.iter().find(|q| dentro([s[0] - q[0], s[1] - q[1]], paso)).copied();
+    // `dentro` pide que `d` quede en el hexágono de apotema `paso`, cuyo vértice más lejano está
+    // a menos de 1,25 pasos: lo que quede más lejos se descarta sin mirar las seis caras, y el
+    // primer `q` que vale sigue siendo el mismo.
+    let rechazo = RechazoPar::de(paso);
+    let metido = |s: [f32; 2]| {
+        pares
+            .iter()
+            .find(|q| rechazo.dentro([s[0] - q[0], s[1] - q[1]]))
+            .copied()
+    };
     metido(p)?;
     let largo = p[0].hypot(p[1]);
     let hacia = if largo > 1e-4 {
@@ -359,7 +412,12 @@ fn apartar(
         if pieza[r] != r {
             continue;
         }
-        let (mut celdas, mut radio) = (Vec::new(), 0.0_f32);
+        let cuantas: usize = racimos
+            .iter()
+            .enumerate()
+            .map(|(k, rk)| rk.as_ref().filter(|_| pieza[k] == r).map_or(0, |rk| rk.celdas.len()))
+            .sum();
+        let (mut celdas, mut radio) = (Vec::with_capacity(cuantas), 0.0_f32);
         for (k, rk) in racimos.iter().enumerate() {
             let Some(rk) = rk.as_ref().filter(|_| pieza[k] == r) else {
                 continue;
@@ -372,17 +430,35 @@ fn apartar(
             cuerpos.push((r, celdas, radio));
         }
     }
+    // qué piezas devolvió el borde y cuáles son la del arrastrado, una vez por pasada: buscarlas
+    // por pareja repetía el barrido de los `n` racimos en cada par que se solapaba
+    let acotada_de: Vec<bool> = cuerpos
+        .iter()
+        .map(|(r, _, _)| (0..n).any(|k| pieza[k] == *r && acotados[k]))
+        .collect();
+    let del_arrastrado_de: Vec<bool> = cuerpos
+        .iter()
+        .map(|(r, _, _)| arrastrado.is_some_and(|a| pieza[a] == *r))
+        .collect();
+    let rechazo = RechazoPar::de(paso);
     let mut solapes = false;
     for (x, (ra, ca, rad_a)) in cuerpos.iter().enumerate() {
-        for (rb, cb, rad_b) in &cuerpos[x + 1..] {
+        for (y, (rb, cb, rad_b)) in cuerpos[x + 1..].iter().enumerate() {
             let (pa, pb) = (*ra, *rb);
             let (dx, dy) = (nodos[pb].x - nodos[pa].x, nodos[pb].y - nodos[pa].y);
             let lejos = rad_a + rad_b + paso;
             if dx * dx + dy * dy >= lejos * lejos {
                 continue;
             }
-            // lo que va de cada celda de la segunda a cada una de la primera: con `p` dentro del
-            // hexágono de alguno, ese par se solapa
+            // descarte sin reservar: lo que va de cada celda de la segunda a cada una de la
+            // primera, mirado par a par; solo si algún par se solapa se juntan los `pares`
+            let solapan = ca.iter().any(|a| {
+                cb.iter()
+                    .any(|b| rechazo.dentro([dx - (a[0] - b[0]), dy - (a[1] - b[1])]))
+            });
+            if !solapan {
+                continue;
+            }
             let pares: Vec<[f32; 2]> = ca
                 .iter()
                 .flat_map(|a| cb.iter().map(move |b| [a[0] - b[0], a[1] - b[1]]))
@@ -392,13 +468,11 @@ fn apartar(
             };
             // contra una pieza que el borde acaba de devolver cede la otra entera, aunque sea la del
             // arrastrado; si no, la del arrastrado no cede
-            let acotada = |pz: usize| (0..n).any(|k| pieza[k] == pz && acotados[k]);
-            let del_arrastrado = |pz: usize| arrastrado.is_some_and(|a| pieza[a] == pz);
-            let (wa, wb) = match (acotada(pa), acotada(pb)) {
+            let (wa, wb) = match (acotada_de[x], acotada_de[x + 1 + y]) {
                 (false, true) => (1.0, 0.0),
                 (true, false) => (0.0, 1.0),
-                _ if del_arrastrado(pa) => (CEDE, 1.0 - CEDE),
-                _ if del_arrastrado(pb) => (1.0 - CEDE, CEDE),
+                _ if del_arrastrado_de[x] => (CEDE, 1.0 - CEDE),
+                _ if del_arrastrado_de[x + 1 + y] => (1.0 - CEDE, CEDE),
                 _ => (0.5, 0.5),
             };
             for k in 0..n {
@@ -565,6 +639,47 @@ mod tests {
                 })
             })
         })
+    }
+
+    /// El rechazo por envolvente nunca descarta un par que `dentro` daría por solapado, tampoco
+    /// en las direcciones de los vértices del hexágono (a unas 1,1547 pasos del centro), y
+    /// `RechazoPar::dentro` da lo mismo que `dentro` solo.
+    #[test]
+    fn rechazo_envolvente_contra_dentro() {
+        let paso = paso();
+        let rechazo = RechazoPar::de(paso);
+        for k in 0..360 {
+            let a = k as f32 * std::f32::consts::TAU / 360.0;
+            let dir = [a.cos(), a.sin()];
+            for m in [0.9f32, 1.0, 1.1, 1.1547, 1.2, 1.25, 1.3, 1.5, 2.0] {
+                let lejos = [dir[0] * m * paso, dir[1] * m * paso];
+                assert_eq!(rechazo.dentro(lejos), dentro(lejos, paso), "{k} {m}: {lejos:?}");
+                if fuera_de_envolvente(lejos, 0.0, 0.0, paso) {
+                    assert!(!dentro(lejos, paso), "{k} {m}: {lejos:?} dentro");
+                }
+            }
+            // con radios: las celdas que más se acercan entre los dos cuerpos
+            for (ra, rb) in [
+                (0.0f32, 0.0f32),
+                (paso, 0.5 * paso),
+                (2.0 * paso, paso),
+                (0.3 * paso, 1.7 * paso),
+            ] {
+                for m in [0.5f32, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0] {
+                    let lejos = [dir[0] * m * paso, dir[1] * m * paso];
+                    if fuera_de_envolvente(lejos, ra, rb, paso) {
+                        let c = [-dir[0] * ra, -dir[1] * ra];
+                        let q = [dir[0] * rb, dir[1] * rb];
+                        let d = [lejos[0] + c[0] - q[0], lejos[1] + c[1] - q[1]];
+                        assert!(!dentro(d, paso), "{k} {m} {ra} {rb}: {d:?} dentro");
+                    }
+                }
+            }
+        }
+        // en el vértice no se rechaza: queda por debajo del umbral de 1,25 pasos
+        let vertice = [0.0, 1.1547 * paso];
+        assert!(!fuera_de_envolvente(vertice, 0.0, 0.0, paso));
+        assert_eq!(rechazo.dentro(vertice), dentro(vertice, paso));
     }
 
     #[test]

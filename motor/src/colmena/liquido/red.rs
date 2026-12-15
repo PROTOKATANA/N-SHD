@@ -106,6 +106,19 @@ impl Burbuja {
         }
     }
 
+    /// Si `p` cae dentro de la burbuja: lo mismo que `a_punto(p) < 0`, con un descarte por lo
+    /// que cubre. Fuera de eso más un margen, la distancia de cada celda pasa de lo que la separa
+    /// del centro menos lo que la burbuja cubre desde él, así que es positiva; el margen cubre el
+    /// redondeo de `f32` al formar `d`, `q` y `cubre`, que crece con lo que cubre la burbuja.
+    pub fn contiene(&self, p: [f32; 2]) -> bool {
+        let d = [p[0] - self.centro[0], p[1] - self.centro[1]];
+        let lejos = self.cubre * 1.001 + 0.1;
+        if d[0] * d[0] + d[1] * d[1] > lejos * lejos {
+            return false;
+        }
+        self.a_punto(p) < 0.0
+    }
+
     /// Distancia con signo de `p` a la burbuja.
     pub fn a_punto(&self, p: [f32; 2]) -> f32 {
         self.celdas.iter().fold(f32::MAX, |m, c| {
@@ -237,7 +250,7 @@ impl Piezas {
     fn fuera(&self, p: usize, q: usize) -> ([f32; 2], [f32; 2]) {
         let (a, b) = (self.piezas[p].centro, self.piezas[q].centro);
         let en = |t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-        let dentro = |r: usize, t: f32| self.piezas[r].burbujas.iter().any(|bu| bu.a_punto(en(t)) < 0.0);
+        let dentro = |r: usize, t: f32| self.piezas[r].burbujas.iter().any(|bu| bu.contiene(en(t)));
         let pasos = (distancia(a, b) / mayor(self.alcance * 0.5, 1e-3))
             .ceil()
             .clamp(1.0, 4096.0) as usize;

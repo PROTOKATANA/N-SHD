@@ -55,3 +55,10 @@
   1920 × 1080 en una GTX 1070, el fotograma de GPU de 4,63 a 3,65 ms (p50); con 6 y 12 racimos, un 12 % menos; grabarlo
   en la CPU, de un 15 a un 37 % menos. Las suposiciones sobre cómo rellena Rust el cbuffer, con `static_assert` y
   comentadas. Volcados del visor de ocho escenas, idénticos.
+- La colmena, otra vez más barata en la CPU sin cambiar un bit: rechazo por envolvente de cada pareja de celdas en un
+  solo sitio (`RechazoPar`, junto a `dentro`), usado por la unión y el choque; en la unión, los racimos ajenos una vez
+  por pareja y los encajes del arrastrado desde la caché de ranuras; en el choque, sin reservar los pares de celdas
+  antes de saber si hacen falta; en la red de canales, una prueba barata de «dentro de la burbuja» antes de medir la
+  distancia. Con 128 racimos: el p99 de la unión con piezas grandes que se atraen, de 2,2 a 1,0 ms; el choque
+  arrastrando contra otros, de 5,7 a 2,7 ms (p50); el líquido, un 26 % menos. El golden de la colmena pasa a 16
+  escenarios. Las imágenes del visor, idénticas byte a byte.

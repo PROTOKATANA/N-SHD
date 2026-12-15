@@ -1,7 +1,7 @@
 //! Banco de la colmena: µs por fotograma de cada etapa, sin dependencias nuevas.
 //! Uso: `cargo run --release --offline --example banco_colmena` (BANCO_FRAMES para alargar).
-//! Imprime media, p50, p99 y máximo por fotograma, separando el transitorio (los primeros 60
-//! fotogramas) del estado asentado (el resto).
+//! Imprime media, p50, p99 y máximo por fotograma, separando el transitorio (los primeros 240
+//! fotogramas, un ciclo entero de arrastre, que llena la caché de ranuras) del asentado.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -22,7 +22,7 @@ const COLORES: [u32; 6] = [
     0xfab3_87ff,
 ];
 
-const TRANSITORIO: usize = 60;
+const TRANSITORIO: usize = 240;
 
 fn colocados(celdas: &[u32], ancho: u32, alto: u32) -> Vec<Nodo> {
     let escala = 1.5f32;
@@ -74,8 +74,39 @@ fn resumen(nombre: &str, muestras: &[u64]) {
     );
 }
 
+/// En dos grupos, para que se fundan en dos piezas grandes que se atraen entre sí.
+fn colocados_dos_grupos(celdas: &[u32]) -> Vec<Nodo> {
+    let mitad = celdas.len() / 2;
+    celdas
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let (g, j) = if i < mitad { (0, i) } else { (1, i - mitad) };
+            let n = if g == 0 { mitad } else { celdas.len() - mitad } as f32;
+            let a = std::f32::consts::TAU * j as f32 / n;
+            let cx = if g == 0 { -190.0 } else { 190.0 };
+            Nodo {
+                x: cx + 140.0 * a.cos(),
+                y: 110.0 * a.sin(),
+                radio: radio_racimo(c),
+                rgba: COLORES[i % 6],
+                celdas: c,
+            }
+        })
+        .collect()
+}
+
 fn correr(nombre: &str, celdas: &[u32], ancho: u32, alto: u32, frames: usize) {
-    let mut nodos = colocados(celdas, ancho, alto);
+    correr_con(nombre, colocados(celdas, ancho, alto), ancho, alto, frames, true);
+}
+
+/// Sin arrastre: las piezas se atraen solas.
+fn correr_quieto(nombre: &str, nodos: Vec<Nodo>, ancho: u32, alto: u32, frames: usize) {
+    correr_con(nombre, nodos, ancho, alto, frames, false);
+}
+
+fn correr_con(nombre: &str, nodos_in: Vec<Nodo>, ancho: u32, alto: u32, frames: usize, arrastra: bool) {
+    let mut nodos = nodos_in;
     let n = nodos.len();
     let mut aristas = Vec::new();
     for i in 0..n.saturating_sub(1) {
@@ -107,20 +138,23 @@ fn correr(nombre: &str, celdas: &[u32], ancho: u32, alto: u32, frames: usize) {
     // ns por fotograma y etapa (la última, el total del fotograma)
     let mut tiempos: Vec<[u64; 7]> = Vec::with_capacity(frames);
     let mut sink = 0f32;
+    let arrastrado: u32 = if arrastra { 1 } else { 0 };
     for f in 0..frames {
-        let ciclo = (f % 240) as f32 / 120.0;
-        let t = if ciclo < 1.0 { ciclo } else { 2.0 - ciclo };
-        nodos[0].x = desde[0] + (hasta[0] - desde[0]) * t;
-        nodos[0].y = desde[1] + (hasta[1] - desde[1]) * t;
+        if arrastra {
+            let ciclo = (f % 240) as f32 / 120.0;
+            let t = if ciclo < 1.0 { ciclo } else { 2.0 - ciclo };
+            nodos[0].x = desde[0] + (hasta[0] - desde[0]) * t;
+            nodos[0].y = desde[1] + (hasta[1] - desde[1]) * t;
+        }
         let mut fila = [0u64; 7];
         let mut marca = Instant::now();
-        black_box(union.unir(&escena, &mut nodos, 1, false, 1.0 / 60.0));
+        black_box(union.unir(&escena, &mut nodos, arrastrado, false, 1.0 / 60.0));
         fila[0] = marca.elapsed().as_nanos() as u64;
         marca = Instant::now();
         let piezas = black_box(union.piezas(n as u32));
         fila[1] = marca.elapsed().as_nanos() as u64;
         marca = Instant::now();
-        black_box(choque.separar(&escena, &mut nodos, 1, &piezas, 1.0 / 60.0));
+        black_box(choque.separar(&escena, &mut nodos, arrastrado, &piezas, 1.0 / 60.0));
         fila[2] = marca.elapsed().as_nanos() as u64;
         marca = Instant::now();
         let vistas = black_box(union.piezas_vistas(&escena, &nodos));
@@ -166,6 +200,20 @@ fn main() {
         .unwrap_or(600);
     let patron128 = [1u32, 3, 5, 2, 4];
     let celdas128: Vec<u32> = (0..128).map(|i| patron128[i % patron128.len()]).collect();
-    correr("peor (128, uno arrastrado)", &celdas128, 1920, 1080, frames);
-    correr("tipico (6, uno arrastrado)", &[5, 3, 10, 7, 2, 4], 900, 600, frames);
+    let solo = std::env::var("BANCO_SOLO").unwrap_or_default();
+    if solo.is_empty() || solo == "peor" {
+        correr("peor (128, uno arrastrado)", &celdas128, 1920, 1080, frames);
+    }
+    if solo.is_empty() || solo == "grandes" {
+        correr_quieto(
+            "piezas grandes (128 en dos grupos)",
+            colocados_dos_grupos(&celdas128),
+            1920,
+            1080,
+            frames,
+        );
+    }
+    if solo.is_empty() || solo == "tipico" {
+        correr("tipico (6, uno arrastrado)", &[5, 3, 10, 7, 2, 4], 900, 600, frames);
+    }
 }

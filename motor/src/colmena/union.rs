@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 
 use super::camara::vista;
-use super::choque::dentro;
+use super::choque::{RechazoPar, fuera_de_envolvente};
 use super::puente::{Escena, Nodo};
 use super::racimo::{ANCHO, CELDA, centros};
 
@@ -86,6 +86,7 @@ fn vecinos(paso: f32) -> [[f32; 2]; 6] {
 /// toquen cara con cara en la rejilla sin solaparse, cada uno una vez, por su ángulo alrededor del
 /// primero. `pares`, lo que va de cada celda del segundo a cada una del primero (como en el choque).
 fn ranuras(pares: &[[f32; 2]], paso: f32) -> Vec<[f32; 2]> {
+    let rechazo = RechazoPar::de(paso);
     let mut r: Vec<[f32; 2]> = Vec::new();
     for q in pares {
         for v in vecinos(paso) {
@@ -95,7 +96,7 @@ fn ranuras(pares: &[[f32; 2]], paso: f32) -> Vec<[f32; 2]> {
             {
                 continue;
             }
-            if pares.iter().any(|x| dentro([e[0] - x[0], e[1] - x[1]], paso)) {
+            if pares.iter().any(|x| rechazo.dentro([e[0] - x[0], e[1] - x[1]])) {
                 continue;
             }
             r.push(e);
@@ -136,6 +137,9 @@ fn piezas(n: usize, uniones: &[Union]) -> Vec<usize> {
         k
     };
     for u in uniones {
+        if u.a >= n || u.b >= n {
+            continue;
+        }
         let (ra, rb) = (raiz(&pieza, u.a), raiz(&pieza, u.b));
         if ra != rb {
             pieza[ra.max(rb)] = ra.min(rb);
@@ -151,20 +155,6 @@ fn pares(primero: &[[f32; 2]], segundo: &[[f32; 2]]) -> Vec<[f32; 2]> {
         .iter()
         .flat_map(|a| segundo.iter().map(move |b| [a[0] - b[0], a[1] - b[1]]))
         .collect()
-}
-
-/// Si el centro del otro, a `lejos` de `en`, queda fuera de la envolvente, ningún par de celdas
-/// puede caer dentro del hexágono de `dentro`: por el triángulo, todo `d` de un par cumple
-/// `|d| >= |lejos| - radio_cs - radio_o`, y dentro exige `|d|` menor que la circunradio del
-/// hexágono, `(paso - 1e-3) / cos(30°) < paso * 1,1547 < paso * 1,25`. La demostración descuenta
-/// el redondeo de f32 al formar `en + c - nodo - q` frente a `en - nodo` (medio ulp de la
-/// coordenada, por 0,71): vale mientras ese error sea mucho menor que el margen
-/// `paso * (1,25 - 1,1547)`, es decir, con coordenadas por debajo de unas 2^25 unidades de mundo
-/// a factor 1 (el límite escala con el paso, y por tanto con el factor). Más lejos, un par justo
-/// en un vértice podría rechazarse sin serlo; allí hay que caer al cálculo par a par.
-fn fuera_de_envolvente(lejos: [f32; 2], radio_cs: f32, radio_o: f32, paso: f32) -> bool {
-    let umbral = radio_cs + radio_o + paso * 1.25;
-    lejos[0] * lejos[0] + lejos[1] * lejos[1] > umbral * umbral
 }
 
 /// Lleva la pieza del racimo `k` entera dentro de la vista `v` (mundo), con todas las celdas de sus
@@ -225,34 +215,19 @@ fn solapa(nodos: &[Nodo], celdas: &[Option<Vec<[f32; 2]>>], k: usize, en: [f32; 
     let Some(ck) = &celdas[k] else {
         return false;
     };
+    let radio_k = ck.iter().map(|q| q[0].hypot(q[1])).fold(0.0, f32::max);
+    let rechazo = RechazoPar::de(paso);
     (0..nodos.len()).any(|o| {
         let Some(co) = celdas.get(o).and_then(Option::as_ref).filter(|_| o != k) else {
             return false;
         };
         let p = [en[0] - nodos[o].x, en[1] - nodos[o].y];
-        pares(co, ck).iter().any(|q| dentro([p[0] - q[0], p[1] - q[1]], paso))
-    })
-}
-
-/// Las uniones que tendría `k` si se soltara ahora: con cada racimo que toque encajado.
-fn encajes(nodos: &[Nodo], celdas: &[Option<Vec<[f32; 2]>>], k: usize, paso: f32) -> Vec<Union> {
-    let Some(ck) = &celdas[k] else {
-        return Vec::new();
-    };
-    let mut uniones = Vec::new();
-    for (o, co) in celdas.iter().enumerate() {
-        let Some(co) = co.as_ref().filter(|_| o != k) else {
-            continue;
-        };
-        let p = [nodos[k].x - nodos[o].x, nodos[k].y - nodos[o].y];
-        let encajado = ranuras(&pares(co, ck), paso)
-            .iter()
-            .any(|e| (e[0] - p[0]).hypot(e[1] - p[1]) < ENCAJE * paso);
-        if encajado {
-            uniones.push(Union { a: o, b: k, desde_a: p });
+        let radio_o = co.iter().map(|q| q[0].hypot(q[1])).fold(0.0, f32::max);
+        if fuera_de_envolvente(p, radio_k, radio_o, paso) {
+            return false;
         }
-    }
-    uniones
+        pares(co, ck).iter().any(|q| rechazo.dentro([p[0] - q[0], p[1] - q[1]]))
+    })
 }
 
 impl UnionRacimos {
@@ -292,15 +267,35 @@ impl UnionRacimos {
         r
     }
 
+    /// Las uniones que tendría `k` si se soltara ahora: con cada racimo que toque encajado. Las
+    /// ranuras salen de la misma caché que las de `atraer`: son el mismo valor.
+    fn encajes_de(&mut self, nodos: &[Nodo], celdas: &[Option<Vec<[f32; 2]>>], k: usize, paso: f32) -> Vec<Union> {
+        let Some(ck) = &celdas[k] else {
+            return Vec::new();
+        };
+        let mut uniones = Vec::new();
+        for (o, co) in celdas.iter().enumerate() {
+            let Some(co) = co.as_ref().filter(|_| o != k) else {
+                continue;
+            };
+            let p = [nodos[k].x - nodos[o].x, nodos[k].y - nodos[o].y];
+            let encajado = self
+                .ranuras_de(&pares(co, ck), paso)
+                .iter()
+                .any(|e| (e[0] - p[0]).hypot(e[1] - p[1]) < ENCAJE * paso);
+            if encajado {
+                uniones.push(Union { a: o, b: k, desde_a: p });
+            }
+        }
+        uniones
+    }
+
     /// Ver el puente. La pieza de cada uno de los `n` primeros racimos: el número de su primer racimo.
     pub fn piezas(&self, n: u32) -> Vec<u32> {
-        let uniones: Vec<Union> = self
-            .uniones
-            .iter()
-            .filter(|u| u.a < n as usize && u.b < n as usize)
-            .copied()
-            .collect();
-        piezas(n as usize, &uniones).into_iter().map(|p| p as u32).collect()
+        piezas(n as usize, &self.uniones)
+            .into_iter()
+            .map(|p| p as u32)
+            .collect()
     }
     /// Ver el puente. Las piezas como se ven: las de `piezas`, con el arrastrado sin Mayús ya en la
     /// pieza a la que está encajado, las uniones que tendrá al soltarlo. Sin esto, mientras se
@@ -330,7 +325,7 @@ impl UnionRacimos {
             };
             let paso = (CELDA.alto * ANCHO + CELDA.separacion) * factor;
             let celdas = self.celdas(nodos, factor);
-            uniones.extend(encajes(nodos, &celdas, k, paso));
+            uniones.extend(self.encajes_de(nodos, &celdas, k, paso));
         }
         piezas(n, &uniones).into_iter().map(|p| p as u32).collect()
     }
@@ -394,7 +389,7 @@ impl UnionRacimos {
         movido |= self.atraer(nodos, &celdas, arrastrado, paso, vista(escena), dt);
         // a lo que está encajado el arrastrado, tras moverse todo
         self.provisionales = match ahora {
-            Some((k, false)) => encajes(nodos, &celdas, k, paso),
+            Some((k, false)) => self.encajes_de(nodos, &celdas, k, paso),
             _ => Vec::new(),
         };
         movido
@@ -483,7 +478,8 @@ impl UnionRacimos {
 
     /// El que se soltó, a los que toque encajado: unido a cada uno.
     fn unir_al_soltar(&mut self, nodos: &[Nodo], celdas: &[Option<Vec<[f32; 2]>>], k: usize, paso: f32) {
-        self.uniones.extend(encajes(nodos, celdas, k, paso));
+        let nuevas = self.encajes_de(nodos, celdas, k, paso);
+        self.uniones.extend(nuevas);
     }
 
     /// Acerca las piezas que no están unidas ni arrastradas a su sitio de encaje (`repartido`) y, al
@@ -539,26 +535,6 @@ impl UnionRacimos {
                     .map_or(0.0, |cs| cs.iter().map(|q| q[0].hypot(q[1])).fold(0.0, f32::max))
             })
             .collect();
-        // si las celdas `cs`, puestas desde `en`, se solapan con algún racimo que no sea de `fuera`.
-        // Rechazo envolvente (bit a bit igual, ver `fuera_de_envolvente`): saltar esos pares no
-        // cambia el resultado.
-        let solapa_con_otros = |cs: &[[f32; 2]], radio_cs: f32, en: [f32; 2], fuera: &[usize]| {
-            (0..n).any(|o| {
-                let Some(co) = celdas[o].as_ref().filter(|_| !fuera.contains(&o)) else {
-                    return false;
-                };
-                let lejos = [en[0] - nodos[o].x, en[1] - nodos[o].y];
-                if fuera_de_envolvente(lejos, radio_cs, radios[o], paso) {
-                    return false;
-                }
-                cs.iter().any(|c| {
-                    co.iter().any(|q| {
-                        let d = [en[0] + c[0] - nodos[o].x - q[0], en[1] + c[1] - nodos[o].y - q[1]];
-                        dentro(d, paso)
-                    })
-                })
-            })
-        };
         let claves: Vec<(usize, usize)> = cuerpos
             .iter()
             .enumerate()
@@ -591,7 +567,32 @@ impl UnionRacimos {
                     self.destinos.retain(|d| (d.0, d.1) != (*ra, *rb));
                     continue;
                 }
+                // si las celdas `cs`, puestas desde `en`, se solapan con algún racimo que no sea
+                // de las dos piezas. Rechazo envolvente (bit a bit igual, ver
+                // `fuera_de_envolvente`): saltar esos pares no cambia el resultado. La lista de
+                // ajenos se hace una vez por pareja: buscar cada racimo en `juntas` en cada paso
+                // del camino costaba más que la propia comprobación.
+                let rechazo = RechazoPar::de(paso);
                 let juntas: Vec<usize> = ma.iter().chain(mb).copied().collect();
+                let ajenos: Vec<usize> = (0..n).filter(|o| !juntas.contains(o)).collect();
+                let solapa_con_otros = |cs: &[[f32; 2]], radio_cs: f32, en: [f32; 2]| {
+                    ajenos.iter().any(|&o| {
+                        let Some(co) = celdas[o].as_ref() else {
+                            return false;
+                        };
+                        let lejos = [en[0] - nodos[o].x, en[1] - nodos[o].y];
+                        if fuera_de_envolvente(lejos, radio_cs, radios[o], paso) {
+                            return false;
+                        }
+                        cs.iter().any(|c| {
+                            let dc = [en[0] + c[0] - nodos[o].x, en[1] + c[1] - nodos[o].y];
+                            if fuera_de_envolvente(dc, 0.0, radios[o], paso) {
+                                return false;
+                            }
+                            co.iter().any(|q| rechazo.dentro([dc[0] - q[0], dc[1] - q[1]]))
+                        })
+                    })
+                };
                 // los sitios de encaje a los que las dos piezas llegan en línea recta, cada una la
                 // mitad, sin solaparse por el camino ni entre ellas ni con nada más : un sitio detrás
                 // de una esquina obligaba a atravesar al otro, la atracción empujaba hacia dentro y el
@@ -607,11 +608,11 @@ impl UnionRacimos {
                             let mitad = [falta[0] * s * 0.5, falta[1] * s * 0.5];
                             let en_a = [nodos[*ra].x - mitad[0], nodos[*ra].y - mitad[1]];
                             let en_b = [nodos[*rb].x + mitad[0], nodos[*rb].y + mitad[1]];
-                            let choca = t < tramos && entre.iter().any(|r| dentro([q[0] - r[0], q[1] - r[1]], paso));
+                            let choca = t < tramos && entre.iter().any(|r| rechazo.dentro([q[0] - r[0], q[1] - r[1]]));
                             let llega = t == tramos;
                             !choca
-                                && !solapa_con_otros(ca, radio_cuerpo_a, en_a, &juntas)
-                                && !solapa_con_otros(cb, radio_cuerpo_b, en_b, &juntas)
+                                && !solapa_con_otros(ca, radio_cuerpo_a, en_a)
+                                && !solapa_con_otros(cb, radio_cuerpo_b, en_b)
                                 && (!llega || (en_la_vista(ca, en_a) && en_la_vista(cb, en_b)))
                         })
                     })
@@ -719,11 +720,12 @@ mod tests {
                 .collect()
         };
         let (ca, cb) = (celdas(a), celdas(b));
+        let rechazo = RechazoPar::de(paso());
         let mut tocan = false;
         for x in &ca {
             for y in &cb {
                 let d = [y[0] - x[0], y[1] - x[1]];
-                if dentro(d, paso()) {
+                if rechazo.dentro(d) {
                     return false;
                 }
                 tocan |= vecinos(paso())
@@ -748,43 +750,6 @@ mod tests {
         assert_eq!(u.uniones.len(), 1);
         assert_eq!(u.piezas_vistas(&escena(2), &nodos), u.piezas(2), "suelto, lo mismo");
         (nodos, u)
-    }
-
-    /// El rechazo por envolvente nunca descarta un par que `dentro` daría por solapado, tampoco
-    /// en las direcciones de los vértices del hexágono (a unas 1,1547 pasos del centro).
-    #[test]
-    fn rechazo_envolvente_contra_dentro() {
-        let paso = paso();
-        for k in 0..360 {
-            let a = k as f32 * std::f32::consts::TAU / 360.0;
-            let dir = [a.cos(), a.sin()];
-            for m in [0.9f32, 1.0, 1.1, 1.1547, 1.2, 1.25, 1.3, 1.5, 2.0] {
-                let lejos = [dir[0] * m * paso, dir[1] * m * paso];
-                if fuera_de_envolvente(lejos, 0.0, 0.0, paso) {
-                    assert!(!dentro(lejos, paso), "{k} {m}: {lejos:?} dentro");
-                }
-            }
-            // con radios: las celdas que más se acercan entre los dos cuerpos
-            for (ra, rb) in [
-                (0.0f32, 0.0f32),
-                (paso, 0.5 * paso),
-                (2.0 * paso, paso),
-                (0.3 * paso, 1.7 * paso),
-            ] {
-                for m in [0.5f32, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0] {
-                    let lejos = [dir[0] * m * paso, dir[1] * m * paso];
-                    if fuera_de_envolvente(lejos, ra, rb, paso) {
-                        let c = [-dir[0] * ra, -dir[1] * ra];
-                        let q = [dir[0] * rb, dir[1] * rb];
-                        let d = [lejos[0] + c[0] - q[0], lejos[1] + c[1] - q[1]];
-                        assert!(!dentro(d, paso), "{k} {m} {ra} {rb}: {d:?} dentro");
-                    }
-                }
-            }
-        }
-        // en el vértice no se rechaza: queda por debajo del umbral de 1,25 pasos
-        let vertice = [0.0, 1.1547 * paso];
-        assert!(!fuera_de_envolvente(vertice, 0.0, 0.0, paso));
     }
 
     #[test]

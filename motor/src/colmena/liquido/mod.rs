@@ -371,6 +371,72 @@ mod tests {
         assert!(cerca(hexagono([0.0, punta + 2.0], a), 2.0));
     }
 
+    /// `contiene` da lo mismo que `a_punto(p) < 0` en todo el barrido: burbujas de 0, 1, 7 y 19
+    /// celdas, factores muy distintos, y puntos dentro, fuera y en el borde, en las direcciones
+    /// de los vértices y en anillos a `cubre`. Con el margen rebajado, un punto de dentro junto
+    /// al borde se daría por fuera y esta prueba fallaría.
+    #[test]
+    fn contiene_coincide_con_a_punto() {
+        let mut formas = Vec::new();
+        let (mut dentro, mut rechazados) = (0u32, 0u32);
+        for &celdas in &[0u32, 1, 7, 19] {
+            for &factor in &[0.5f32, 1.0, 1.8, 100.0, 100_000.0] {
+                for &centro in &[[0.0f32, 0.0], [123.4, -56.7]] {
+                    let p = if celdas == 0 {
+                        nodo(centro[0], centro[1], 10.0, 0xffff_ffff)
+                    } else {
+                        racimo(centro[0], centro[1], celdas, 0xffff_ffff)
+                    };
+                    let b = Burbuja::de(0, &p, factor, &mut formas);
+                    let cubre = b.cubre;
+                    let lejos = cubre * 1.001 + 0.1;
+                    let mut radios: Vec<f32> = [0.0f32, 0.5, 0.8, 0.9, 0.95, 0.98, 0.99, 0.995, 1.0, 1.005, 1.01, 1.02]
+                        .iter()
+                        .map(|f| cubre * f)
+                        .collect();
+                    for d in [-0.3f32, -0.1, 0.1, 0.3] {
+                        radios.push(cubre + d);
+                    }
+                    for k in 0..72 {
+                        let ang = (k as f32 * 5.0).to_radians();
+                        let dir = [ang.cos(), ang.sin()];
+                        for &r in &radios {
+                            let q = [centro[0] + dir[0] * r, centro[1] + dir[1] * r];
+                            let esperado = b.a_punto(q) < 0.0;
+                            assert_eq!(
+                                b.contiene(q),
+                                esperado,
+                                "celdas {celdas} factor {factor} centro {centro:?} punto {q:?} cubre {cubre}"
+                            );
+                            if esperado {
+                                dentro += 1;
+                            }
+                            let d = [q[0] - b.centro[0], q[1] - b.centro[1]];
+                            if d[0] * d[0] + d[1] * d[1] > lejos * lejos {
+                                rechazados += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            dentro > 1_000 && rechazados > 1_000,
+            "dentro {dentro}, rechazados {rechazados}"
+        );
+        // la burbuja enorme, junto al borde en la dirección de un vértice: el redondeo al formar
+        // el cuadrado ya pasa del margen absoluto, y solo el relativo la deja dentro
+        let mut formas_enorme = Vec::new();
+        let enorme = Burbuja::de(0, &racimo(0.0, 0.0, 3, 0xffff_ffff), 100_000.0, &mut formas_enorme);
+        let borde = [-2720752.3, 1571002.9];
+        assert!(
+            enorme.a_punto(borde) < 0.0,
+            "dentro, junto al borde: {}",
+            enorme.a_punto(borde)
+        );
+        assert!(enorme.contiene(borde), "con el margen relativo, también dentro");
+    }
+
     /// Una pieza de varios racimos está en la red en su centro de masa (por celdas): un ancla
     /// detrás de los nodos, de su pieza, con el color medio y la gota mayor, que no es una gota.
     /// Los enlaces entre dos piezas son un solo canal; los de dentro de una pieza, ninguno.
