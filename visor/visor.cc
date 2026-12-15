@@ -1101,13 +1101,13 @@ public:
 
 		const rust :: Vec<std :: uint32_t> piezas = union_->piezas(static_cast<std :: uint32_t>(nodos_.size())) ;
 
-		// el líquido, con el arrastrado ya en la pieza a la que está encajado
+		choque_->separar(escena_ , rust :: Slice<shd :: colmena :: Nodo>(nodos_.data() , nodos_.size()) , static_cast<std :: uint32_t>(agarrado_ + 1) , rust :: Slice<const std :: uint32_t>(piezas.data() , piezas.size()) , dt) ;
 
-		const rust :: Vec<std :: uint32_t> vistas = union_->piezas_vistas(static_cast<std :: uint32_t>(nodos_.size())) ;
+		// el líquido, con el arrastrado ya en la pieza a la que está encajado donde lo deja el choque
+
+		const rust :: Vec<std :: uint32_t> vistas = union_->piezas_vistas(escena_ , rust :: Slice<const shd :: colmena :: Nodo>(nodos_.data() , nodos_.size())) ;
 
 		piezas_.assign(vistas.begin() , vistas.end()) ;
-
-		choque_->separar(escena_ , rust :: Slice<shd :: colmena :: Nodo>(nodos_.data() , nodos_.size()) , static_cast<std :: uint32_t>(agarrado_ + 1) , rust :: Slice<const std :: uint32_t>(piezas.data() , piezas.size()) , dt) ;
 
 		if (!uniforme_) {
 

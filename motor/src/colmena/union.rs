@@ -51,8 +51,8 @@ pub struct UnionRacimos {
     destinos: Vec<(usize, usize, [f32; 2])>,
     /// El que se arrastraba en la llamada anterior, y si con su pieza.
     arrastrando: Option<(usize, bool)>,
-    /// Las uniones del arrastrado sin Mayús con los racimos a los que está encajado ahora: las que
-    /// tendrá al soltarlo. Solo para verlas (`piezas_vistas`), no para el choque.
+    /// Las uniones del arrastrado sin Mayús con los racimos a los que está encajado donde lo deja
+    /// la unión, adonde lo lleva el choque. Solo para verlas (`piezas_vistas`), no para el choque.
     provisionales: Vec<Union>,
 }
 
@@ -237,18 +237,54 @@ impl UnionRacimos {
             .collect();
         piezas(n as usize, &uniones).into_iter().map(|p| p as u32).collect()
     }
-    /// Ver el puente. Las piezas como se ven: las de `piezas`, con el arrastrado ya en la pieza a la
-    /// que está encajado. Sin esto, mientras se arrastraba seguía siendo una pieza aparte y el
-    /// líquido le dibujaba su propio canal junto al de la pieza (Katana, 2026-11-25).
-    pub fn piezas_vistas(&self, n: u32) -> Vec<u32> {
-        let uniones: Vec<Union> = self
+    /// Ver el puente. Las piezas como se ven: las de `piezas`, con el arrastrado sin Mayús ya en la
+    /// pieza a la que está encajado, las uniones que tendrá al soltarlo. Sin esto, mientras se
+    /// arrastraba seguía siendo una pieza aparte y el líquido le dibujaba su propio canal junto al de
+    /// la pieza (Katana, 2026-11-25). Encajado donde lo deja la unión o donde está en `nodos`, tras el
+    /// choque, que lo lleva de lo uno a lo otro poco a poco: solo con lo primero, se veía fuera de su
+    /// pieza estando aún encajado en ella, y los canales de las dos cambiaban de camino de golpe; solo
+    /// con lo segundo, al pasar de un encaje a otro de la misma pieza se veía fuera unos fotogramas
+    /// (Katana, 2026-12-15).
+    pub fn piezas_vistas(&mut self, escena: &Escena, nodos: &[Nodo]) -> Vec<u32> {
+        let n = (escena.cuenta_nodos as usize).min(nodos.len());
+        let nodos = &nodos[..n];
+        let mut uniones: Vec<Union> = self
             .uniones
             .iter()
             .chain(&self.provisionales)
-            .filter(|u| u.a < n as usize && u.b < n as usize)
+            .filter(|u| u.a < n && u.b < n)
             .copied()
             .collect();
-        piezas(n as usize, &uniones).into_iter().map(|p| p as u32).collect()
+        if let Some((k, false)) = self.arrastrando
+            && k < n
+        {
+            let factor = if escena.factor_radio > 0.0 {
+                escena.factor_radio
+            } else {
+                1.0
+            };
+            let paso = (CELDA.alto * ANCHO + CELDA.separacion) * factor;
+            let celdas = self.celdas(nodos, factor);
+            uniones.extend(encajes(nodos, &celdas, k, paso));
+        }
+        piezas(n, &uniones).into_iter().map(|p| p as u32).collect()
+    }
+
+    /// Las celdas de cada nodo, alrededor de él (sin su posición); None, sin celdas o sin sitio.
+    fn celdas(&mut self, nodos: &[Nodo], factor: f32) -> Vec<Option<Vec<[f32; 2]>>> {
+        nodos
+            .iter()
+            .map(|p| {
+                (p.celdas > 0 && p.x.is_finite() && p.y.is_finite()).then(|| {
+                    self.formas
+                        .entry(p.celdas)
+                        .or_insert_with(|| centros(p.celdas, CELDA.alto, CELDA.separacion))
+                        .iter()
+                        .map(|c| [c[0] * factor, c[1] * factor])
+                        .collect()
+                })
+            })
+            .collect()
     }
     /// Ver el puente. Lleva la pieza del arrastrado o recoloca el arrastrado, une al soltar, atrae
     /// y encaja los demás, tras `dt` segundos. `arrastrado`: el índice + 1 del que lleva el cursor
@@ -267,20 +303,7 @@ impl UnionRacimos {
         let paso = (CELDA.alto * ANCHO + CELDA.separacion) * factor;
         self.uniones.retain(|u| u.a < n && u.b < n);
         self.destinos.retain(|&(a, b, _)| a < n && b < n);
-        let bien = |p: &Nodo| p.celdas > 0 && p.x.is_finite() && p.y.is_finite();
-        let celdas: Vec<Option<Vec<[f32; 2]>>> = nodos
-            .iter()
-            .map(|p| {
-                bien(p).then(|| {
-                    self.formas
-                        .entry(p.celdas)
-                        .or_insert_with(|| centros(p.celdas, CELDA.alto, CELDA.separacion))
-                        .iter()
-                        .map(|c| [c[0] * factor, c[1] * factor])
-                        .collect()
-                })
-            })
-            .collect();
+        let celdas = self.celdas(nodos, factor);
         // al empezar a arrastrar uno sin Mayús, sale de su pieza
         let ahora = arrastrado.map(|k| (k, pieza));
         if let Some((k, false)) = ahora
@@ -622,7 +645,7 @@ mod tests {
         let mut u = UnionRacimos::default();
         pasar(&mut u, &mut nodos, 0, false, 1.0);
         assert_eq!(u.uniones.len(), 1);
-        assert_eq!(u.piezas_vistas(2), u.piezas(2), "suelto, lo mismo");
+        assert_eq!(u.piezas_vistas(&escena(2), &nodos), u.piezas(2), "suelto, lo mismo");
         (nodos, u)
     }
 
@@ -633,7 +656,7 @@ mod tests {
         pasar(&mut u, &mut nodos, 0, false, 1.0);
         assert!(encajados(&nodos[0], &nodos[1]), "{nodos:?}");
         assert_eq!(u.uniones.len(), 1);
-        assert_eq!(u.piezas_vistas(2), u.piezas(2), "suelto, lo mismo");
+        assert_eq!(u.piezas_vistas(&escena(2), &nodos), u.piezas(2), "suelto, lo mismo");
     }
 
     #[test]
@@ -686,6 +709,29 @@ mod tests {
         assert_eq!(nodos, antes);
     }
 
+    /// Mientras el choque no lo saca de su encaje, se ve en su pieza aunque la unión ya lo quiera en
+    /// otro sitio, lejos: antes se veía fuera, y los canales de las dos cambiaban de golpe.
+    #[test]
+    fn se_ve_en_su_pieza_mientras_sigue_encajado() {
+        let mut nodos = [nodo(0.0, 0.0, 7), nodo(3.3 * paso(), 2.0, 3)];
+        let mut u = UnionRacimos::default();
+        u.unir(&escena(2), &mut nodos, 2, false, 1.0 / 60.0);
+        let encajado = nodos;
+        // el ratón, lejos de todo: la unión lo deja allí, pero el choque aún no lo ha movido
+        nodos[1].x = 12.0 * paso();
+        u.unir(&escena(2), &mut nodos, 2, false, 1.0 / 60.0);
+        assert_eq!(
+            u.piezas_vistas(&escena(2), &encajado),
+            vec![0, 0],
+            "donde está, encajado"
+        );
+        assert_eq!(
+            u.piezas_vistas(&escena(2), &nodos),
+            vec![0, 1],
+            "donde la unión, ya fuera"
+        );
+    }
+
     #[test]
     fn al_soltarlo_encajado_se_une_y_mientras_se_ve_ya_unido() {
         let mut nodos = [nodo(0.0, 0.0, 7), nodo(3.3 * paso(), 2.0, 3)];
@@ -693,10 +739,14 @@ mod tests {
         u.unir(&escena(2), &mut nodos, 2, false, 1.0 / 60.0);
         assert!(u.uniones.is_empty(), "mientras se arrastra, no");
         assert_eq!(u.piezas(2), vec![0, 1], "para el choque, aparte");
-        assert_eq!(u.piezas_vistas(2), vec![0, 0], "pero se ve ya en su pieza");
+        assert_eq!(
+            u.piezas_vistas(&escena(2), &nodos),
+            vec![0, 0],
+            "pero se ve ya en su pieza"
+        );
         u.unir(&escena(2), &mut nodos, 0, false, 1.0 / 60.0);
         assert_eq!(u.uniones.len(), 1);
-        assert_eq!(u.piezas_vistas(2), u.piezas(2), "suelto, lo mismo");
+        assert_eq!(u.piezas_vistas(&escena(2), &nodos), u.piezas(2), "suelto, lo mismo");
     }
 
     #[test]

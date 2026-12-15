@@ -211,11 +211,15 @@ impl Piezas {
     }
 
     /// Si el tramo recto del centro de `p` al de `q` no roza ninguna burbuja ajena: ninguna queda a
-    /// menos del radio del tubo de su eje.
+    /// menos del radio del tubo de su eje. Solo cuenta lo que se ve del tramo: de donde sale de la
+    /// burbuja de `p` a donde entra en la de `q` (`fuera`). Dentro de ellas el tubo se funde con su
+    /// burbuja; contado entero, un racimo pegado a otra pieza sin unirse a ella tenía su centro a
+    /// menos de un tubo de la burbuja de la otra, ningún tramo suyo valía, y sus canales daban la
+    /// vuelta por medio de la colmena (Katana, 2026-12-15).
     pub fn libre(&mut self, p: usize, q: usize) -> bool {
         let k = p.min(q) * self.piezas.len() + p.max(q);
         if self.libres[k] == 0 {
-            let (a, b) = (self.piezas[p].centro, self.piezas[q].centro);
+            let (a, b) = self.fuera(p, q);
             let roza = self.piezas.iter().enumerate().any(|(r, pr)| {
                 r != p
                     && r != q
@@ -225,6 +229,26 @@ impl Piezas {
             self.libres[k] = if roza { 2 } else { 1 };
         }
         self.libres[k] == 1
+    }
+
+    /// Lo que se ve del tramo recto del centro de `p` al de `q`: de donde sale de la burbuja de `p` a
+    /// donde entra en la de `q`, a pasos de medio tubo (una burbuja de varios racimos no es
+    /// convexa). Si las burbujas lo cubren entero, nada: un punto, el del medio.
+    fn fuera(&self, p: usize, q: usize) -> ([f32; 2], [f32; 2]) {
+        let (a, b) = (self.piezas[p].centro, self.piezas[q].centro);
+        let en = |t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        let dentro = |r: usize, t: f32| self.piezas[r].burbujas.iter().any(|bu| bu.a_punto(en(t)) < 0.0);
+        let pasos = (distancia(a, b) / mayor(self.alcance * 0.5, 1e-3))
+            .ceil()
+            .clamp(1.0, 4096.0) as usize;
+        let t = |i: usize| i as f32 / pasos as f32;
+        let desde = (0..=pasos).find(|&i| !dentro(p, t(i))).unwrap_or(pasos);
+        let hasta = (0..=pasos).rev().find(|&i| !dentro(q, t(i))).unwrap_or(0);
+        if desde > hasta {
+            let medio = en((t(desde) + t(hasta)) * 0.5);
+            return (medio, medio);
+        }
+        (en(t(desde)), en(t(hasta)))
     }
 
     /// El camino más corto de tramos libres de `origen` a `destino`, de pieza en pieza, o `None` si

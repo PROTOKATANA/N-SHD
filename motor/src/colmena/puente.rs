@@ -153,8 +153,8 @@ mod ffi {
         fn piezas(self: &UnionRacimos, n: u32) -> Vec<u32>;
 
         /// Las piezas como se ven, para el líquido: con el arrastrado ya en la pieza a la que está
-        /// encajado, aunque no se una hasta soltarlo.
-        fn piezas_vistas(self: &UnionRacimos, n: u32) -> Vec<u32>;
+        /// encajado en `nodos`, aunque no se una hasta soltarlo. Con los nodos tras el choque.
+        fn piezas_vistas(self: &mut UnionRacimos, escena: &Escena, nodos: &[Nodo]) -> Vec<u32>;
 
         /// Atrae, encaja y une los racimos que se acercan; el arrastrado, recolocado de encaje en
         /// encaje y unido al soltarlo, o con su pieza si `pieza` (Mayús). Tras

@@ -426,6 +426,27 @@ mod tests {
         assert_eq!(tubos_de(&nodos, &[0, 1], &[0, 1, 2, 3]).1, vec![(0, 2), (2, 3), (3, 1)]);
     }
 
+    /// Un racimo pegado a otra pieza sin estar unido a ella (el arrastrado que sale de su encaje):
+    /// su canal hacia una pieza lejana sale recto de él. Antes, su centro quedaba a menos de un tubo
+    /// de la burbuja de al lado, ningún tramo suyo valía, el de la otra pieza tampoco (pasaba por la
+    /// suya), y el canal daba la vuelta por otra pieza al otro lado de la colmena (Katana,
+    /// 2026-12-15; las posiciones, las de su captura).
+    #[test]
+    fn el_canal_de_un_racimo_pegado_a_otra_pieza_sale_recto() {
+        let nodos = [
+            racimo(0.0, 0.0, 7, 0xf9e2_afff),
+            racimo(39.8, -9.8, 2, 0xcba6_f7ff),
+            racimo(333.1, -13.7, 4, 0xfab3_87ff),
+            racimo(68.0, 364.6, 10, 0xa6e3_a1ff),
+        ];
+        let tubos = tubos_de(&nodos, &[3, 0, 0, 1, 1, 2], &[0, 1, 2, 3]).1;
+        assert!(tubos.contains(&(1, 2)), "de la morada a la naranja, recto: {tubos:?}");
+        assert!(
+            !tubos.iter().any(|&(a, b)| a.min(b) == 2 && a.max(b) == 3),
+            "sin pasar por la verde: {tubos:?}"
+        );
+    }
+
     /// Dos enlaces que van por el mismo sitio comparten el canal: del 0 al 2, por el 1, que está en
     /// medio, y del 0 al 1: dos tramos, no tres.
     #[test]
