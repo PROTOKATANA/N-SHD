@@ -750,7 +750,7 @@ mod tests {
             let mut sin_solape = false;
             for f in 0..900 {
                 u.unir(&e, &mut nodos, 0, false, 1.0 / 60.0);
-                sin_solape = choque.separar(&e, &mut nodos, 0, &u.piezas(6));
+                sin_solape = choque.separar(&e, &mut nodos, 0, &u.piezas(6), 1.0 / 60.0);
                 if f >= 600 {
                     recorrido += nodos
                         .iter()
@@ -821,7 +821,7 @@ mod tests {
             let mut choque = ChoqueRacimos::default();
             for _ in 0..600 {
                 u.unir(&e, &mut nodos, 0, false, 1.0 / 60.0);
-                choque.separar(&e, &mut nodos, 0, &u.piezas(6));
+                choque.separar(&e, &mut nodos, 0, &u.piezas(6), 1.0 / 60.0);
             }
             // como el visor: el agarrado, donde lo deja el ratón, acotado a la vista
             let mut raton = [nodos[2].x, nodos[2].y];
@@ -831,7 +831,10 @@ mod tests {
                 nodos[2].x = raton[0].clamp(-ax, ax);
                 nodos[2].y = raton[1].clamp(-ay, ay);
                 u.unir(&e, &mut nodos, 3, true, 1.0 / 60.0);
-                assert!(choque.separar(&e, &mut nodos, 3, &u.piezas(6)), "{f}: solapados");
+                assert!(
+                    choque.separar(&e, &mut nodos, 3, &u.piezas(6), 1.0 / 60.0),
+                    "{f}: solapados"
+                );
                 assert!(sale(&nodos) < 1e-2, "{f}: sale {} de la vista", sale(&nodos));
             }
         }
@@ -855,7 +858,7 @@ mod tests {
         let mut choque = ChoqueRacimos::default();
         for _ in 0..600 {
             u.unir(&e, &mut nodos, 0, false, 1.0 / 60.0);
-            choque.separar(&e, &mut nodos, 0, &u.piezas(6));
+            choque.separar(&e, &mut nodos, 0, &u.piezas(6), 1.0 / 60.0);
         }
         assert!(u.piezas(6).iter().all(|&q| q == 0), "una sola pieza: {:?}", u.piezas(6));
         let forma: Vec<[f32; 2]> = nodos.iter().map(|q| [q.x - nodos[0].x, q.y - nodos[0].y]).collect();
@@ -864,7 +867,7 @@ mod tests {
             nodos[5].x += salto * (f as f32 * 0.3).cos();
             nodos[5].y += salto * (f as f32 * 0.3).sin();
             u.unir(&e, &mut nodos, 6, true, 1.0 / 60.0);
-            assert!(choque.separar(&e, &mut nodos, 6, &u.piezas(6)));
+            assert!(choque.separar(&e, &mut nodos, 6, &u.piezas(6), 1.0 / 60.0));
             for (q, s) in nodos.iter().zip(&forma) {
                 let d = [q.x - nodos[0].x - s[0], q.y - nodos[0].y - s[1]];
                 assert!(d[0].hypot(d[1]) < 1e-2, "{f}: se deforma {d:?}");

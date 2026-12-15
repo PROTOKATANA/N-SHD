@@ -8,7 +8,9 @@ mod rejilla;
 
 use super::color_rgba;
 use super::puente::{CamaraGpu, Escena, LiquidoGpu, Nodo};
+use super::racimo::MAX_RACIMOS;
 
+pub use red::HOLGURA_BURBUJA;
 use rejilla::repartir;
 pub use rejilla::{REJILLA_MAX_CELDAS, REJILLA_MAX_INDICES, REJILLA_MAX_LADO};
 
@@ -50,13 +52,16 @@ pub const FORMA: FormaLiquido = FormaLiquido {
     enlace: 16.0,
 };
 
-/// Gotas que el líquido rodea con su anillo: la distancia de cada una ocupa su sitio en un buffer
-/// de este tamaño (`PasadaLiquido`). Los nodos de más se pintan como un nodo de nodos.
-pub const MAX_GOTAS: usize = 16;
-
 /// radios de la gota: lo que asoma, alrededor de ella, el anillo que le pinta el líquido de los
 /// enlaces. La gota choca con la vista a esa distancia, para que quepa.
 pub const ANILLO: f32 = FORMA.gota_vortice - 1.0;
+
+/// Lo que asoma la burbuja de un racimo más allá de sus celdas pegadas, en mundo: el anillo de su
+/// gota (`radio`, el de su nodo) y la holgura de la burbuja aproximada en la CPU. Lo usan la red
+/// (qué canales la rozan) y el choque (dónde quedan los bordes de la vista).
+pub fn borde_burbuja(radio: f32, factor: f32) -> f32 {
+    ANILLO * radio * factor + red::HOLGURA_BURBUJA * factor
+}
 
 pub const ALCANCE_FUSION: f32 = 4.0;
 
@@ -101,13 +106,14 @@ pub fn rellenar_liquido(
         return false;
     }
     *caja = [3.4e38, 3.4e38, -3.4e38, -3.4e38];
-    // cada nodo es una gota, que ocupa su nodo entero (el remolino mide su radio): la gota del
-    // líquido es más pequeña, para que solo asome alrededor, y es un anillo que la sigue. Como el
-    // vórtice de nodos. Las que pasen de MAX_GOTAS, círculos, como un nodo de nodos
+    // cada racimo va envuelto en su burbuja, la que el líquido pinta alrededor de sus celdas, que
+    // ocupan su nodo entero: la gota del líquido es más pequeña, para que solo asome alrededor, como
+    // la del vórtice de nodos. Un nodo sin racimo (o de los que no caben en el cbuffer de los
+    // racimos), un círculo, como un nodo de nodos
     let encoge = FORMA.gota_vortice / FORMA.gota;
     liquido.anillo = [ANILLO, FORMA.enlace * factor, 0.0, 0.0];
     for (i, p) in n.iter().enumerate() {
-        let gota = i < MAX_GOTAS;
+        let gota = p.celdas > 0 && i < MAX_RACIMOS;
         let radio = p.radio * factor;
         let visible = radio * if gota { encoge } else { 1.0 };
         // su pieza: sin piezas, cada uno la suya
@@ -144,11 +150,6 @@ pub fn rellenar_liquido(
 }
 
 /// Ver el puente.
-pub fn max_gotas() -> u32 {
-    MAX_GOTAS as u32
-}
-
-/// Ver el puente.
 pub fn rellenar_liquido_en_camara(
     escena: &Escena,
     nodos: &[Nodo],
@@ -181,6 +182,11 @@ mod tests {
         }
     }
 
+    /// El mismo nodo con un racimo (tres celdas): envuelto en su burbuja.
+    fn racimo_en(n: Nodo) -> Nodo {
+        Nodo { celdas: 3, ..n }
+    }
+
     fn escena(nodos: u32) -> Escena {
         Escena {
             centro_x: 10.0,
@@ -195,7 +201,10 @@ mod tests {
 
     #[test]
     fn cubre_los_nodos_y_salta_los_enlaces_rotos() {
-        let nodos = [nodo(0.0, 0.0, 10.0, 0xff00_00ff), nodo(100.0, 0.0, 10.0, 0x00ff_00ff)];
+        let nodos = [
+            racimo_en(nodo(0.0, 0.0, 10.0, 0xff00_00ff)),
+            racimo_en(nodo(100.0, 0.0, 10.0, 0x00ff_00ff)),
+        ];
         // el segundo par apunta a un nodo que no existe
         let pares = [0, 1, 0, 7];
         let mut l = LiquidoGpu::vacio();
@@ -265,7 +274,10 @@ mod tests {
     /// El factor de la cámara (los topes de zoom) agranda o encoge las gotas.
     #[test]
     fn el_factor_de_radio_escala_las_gotas() {
-        let nodos = [nodo(0.0, 0.0, 10.0, 0xff00_00ff), nodo(100.0, 0.0, 40.0, 0x00ff_00ff)];
+        let nodos = [
+            racimo_en(nodo(0.0, 0.0, 10.0, 0xff00_00ff)),
+            racimo_en(nodo(100.0, 0.0, 40.0, 0x00ff_00ff)),
+        ];
         let e = Escena {
             factor_radio: 0.5,
             ..escena(2)
@@ -463,10 +475,10 @@ mod tests {
         }
     }
 
-    /// Una escena al azar: hasta MAX_GOTAS racimos sin solaparse, algunos unidos en piezas (pegados a
+    /// Una escena al azar: hasta 16 racimos sin solaparse, algunos unidos en piezas (pegados a
     /// otro de su pieza), y enlaces al azar.
     fn escena_al_azar(azar: &mut Azar) -> (Vec<Nodo>, Vec<u32>, Vec<u32>) {
-        let cuantos = 3 + (azar.sig() * (MAX_GOTAS - 2) as f32) as usize;
+        let cuantos = 3 + (azar.sig() * 14.0) as usize;
         let colores = [0xff00_00ff, 0x00ff_00ff, 0x0000_ffff, 0xffff_00ff];
         let mut nodos: Vec<Nodo> = Vec::new();
         let mut piezas: Vec<u32> = Vec::new();
@@ -617,15 +629,32 @@ mod tests {
         assert!(con_juntas >= 30, "solo {con_juntas} escenas con cruces");
     }
 
-    /// Pasadas MAX_GOTAS, círculos: no hay distancia de su gota que leer.
+    /// Un nodo con racimo lleva su burbuja (en `colores.a`, su radio); uno sin celdas, o de los que no
+    /// caben en el cbuffer de los racimos, un círculo.
     #[test]
-    fn las_que_pasan_del_tope_no_tienen_anillo() {
-        let nodos = vec![nodo(0.0, 0.0, 10.0, 0xffff_ffff); MAX_GOTAS + 2];
+    fn solo_los_racimos_llevan_burbuja() {
+        let mut nodos = vec![nodo(0.0, 0.0, 10.0, 0xffff_ffff); MAX_RACIMOS + 2];
+        for n in nodos.iter_mut().take(MAX_RACIMOS + 1) {
+            n.celdas = 3;
+        }
+        nodos[1].celdas = 0;
         let mut l = LiquidoGpu::vacio();
         let mut caja = [0.0; 4];
-        rellenar_liquido(&escena(MAX_GOTAS as u32 + 2), &nodos, &[], &[], &mut l, &mut caja, true);
-        assert!(l.colores[..MAX_GOTAS].iter().all(|c| c[3] > 0.0));
-        assert!(l.colores[MAX_GOTAS..MAX_GOTAS + 2].iter().all(|c| c[3] == 0.0));
+        rellenar_liquido(
+            &escena(MAX_RACIMOS as u32 + 2),
+            &nodos,
+            &[],
+            &[],
+            &mut l,
+            &mut caja,
+            true,
+        );
+        assert!(l.colores[0][3] > 0.0 && l.colores[MAX_RACIMOS - 1][3] > 0.0);
+        assert!(l.colores[1][3] == 0.0, "sin celdas");
+        assert!(
+            l.colores[MAX_RACIMOS][3] == 0.0 && l.colores[MAX_RACIMOS + 1][3] == 0.0,
+            "no caben"
+        );
     }
 
     // ---- la cuenta del shader (pasada_liquido), copiada aquí; la gota, como un círculo ----

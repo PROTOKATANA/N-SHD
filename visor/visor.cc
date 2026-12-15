@@ -15,7 +15,10 @@
 // AGUJERO_VOLCAR_TIEMPOS, escribe esos fotogramas en PPM, tal como se ven, y
 // sale. Con AGUJERO_RELOJ, el reloj avanza 1/60 s por fotograma (en los nodos, 1/SHD_NODOS_FPS). SHD_TAM=<a>x<b>
 // fija el tamaño de la vista, y SHD_LIENZO=<a>x<b> el del arranque. En los nodos,
-// SHD_NODOS_VOLCAR=<f1,f2…> vuelca esos fotogramas, y SHD_NODOS_GUION mueve los
+// SHD_NODOS_VOLCAR=<f1,f2…> vuelca esos fotogramas (en la colmena, SHD_COLMENA_POS=<x,y;…> pone
+// cada racimo en su sitio, para repetir una escena, y SHD_SIN_REJILLA recorre en el líquido la
+// lista entera en cada píxel, para descartar la rejilla; SHD_NODOS_GUION=borde lleva el primer
+// racimo contra el borde derecho, lo tiene ahí y lo suelta), y SHD_NODOS_GUION mueve los
 // nodos solo, para ver los choques sin ratón ; con SHD_NODOS_GUION=arrastre, el
 // vórtice va de lado a lado cada vez más rápido; con SHD_NODOS_GUION=pared, atraviesa una
 // pared de nodos y se aleja; con SHD_NODOS_GUION=cerca, se acerca a un enlace ajeno hasta
@@ -66,8 +69,6 @@
 # include "pasada_gota.h"
 
 # include "pasada_liquido.h"
-
-# include "colmena/pasada_gota.h"
 
 # include "colmena/pasada_liquido.h"
 
@@ -1007,47 +1008,31 @@ private:
 
 } ;
 
-// La colmena : una gota por nodo con la forma de su racimo de hexágonos, unidas en cadena por los
-// enlaces (nucleo/colmena, una copia de nodos sin el fluido de los canales ni el de la gota). Se ven
-// los hexágonos y el anillo que sigue a cada gota. Arrastrar mueve cualquier racimo, sin salir de la
+// La colmena : un racimo de hexágonos por nodo, cada uno una gelatina envuelta en su burbuja, unidos
+// en cadena por los canales del líquido (nucleo/colmena). Arrastrar mueve cualquier racimo, sin salir de la
 // ventana más de lo que se puede aplastar. SHD_COLMENA_CELDAS=<n,n,...>, las celdas de cada nodo, de
 // serie 5,3,10,7,2,4; con SHD_NODOS_GUION, dan vueltas solas y el primero va y viene contra el borde
 // derecho, para medir con SHD_BANCO_GPU. Los racimos se atraen y encajan (union) y no se superponen
-// (choque); cada gota ve a los
-// demás con su forma, sus hexágonos. Con SHD_NODOS_GUION=choque, el ratón lleva un racimo contra otro
+// (choque); la gelatina de cada uno se aplasta contra los bordes. Con SHD_NODOS_GUION=choque, el ratón lleva un racimo contra otro
 
 class EscenaColmena final : public Escena {
 
 public:
 
-	explicit EscenaColmena(const shd :: Gpu & gpu) : gpu_(gpu) , celdas_(celdas_de_entorno()) , gotas_(std :: min(static_cast<std :: uint32_t>(celdas_.size()) , shd :: colmena :: max_gotas())) , racimos_(static_cast<std :: uint32_t>(celdas_.size())) {
+	explicit EscenaColmena(const shd :: Gpu & gpu) : gpu_(gpu) , celdas_(celdas_de_entorno()) , racimos_(static_cast<std :: uint32_t>(celdas_.size())) {
 
 		const char * fps = std :: getenv("SHD_NODOS_FPS") ;
 
-		const auto reloj = [fps]() -> shd :: Reloj { return std :: getenv("AGUJERO_RELOJ") ? shd :: reloj_de_pasos(1.0 / (fps ? std :: atof(fps) : 60.0)) : shd :: reloj_monotono() ; } ;
+		shd :: Reloj reloj = std :: getenv("AGUJERO_RELOJ") ? shd :: reloj_de_pasos(1.0 / (fps ? std :: atof(fps) : 60.0)) : shd :: reloj_monotono() ;
 
-		std :: vector<std :: unique_ptr<shd :: colmena :: PasadaGota>> todas ;
+		auto los_racimos = std :: make_unique<shd :: colmena :: PasadaRacimos>(std :: move(reloj)) ;
 
-		std :: vector<const shd :: colmena :: DistanciaGota *> distancias ;
+		// el líquido envuelve cada racimo en su burbuja, con sus celdas deformadas : las lee del
+		// cbuffer de los racimos, que se pintan encima
 
-		for (std :: uint32_t k = 0 ; k < gotas_ ; k++) {
+		pasadas_.push_back(std :: make_unique<shd :: colmena :: PasadaLiquido>(* los_racimos , !std :: getenv("SHD_SIN_REJILLA"))) ;
 
-			todas.push_back(std :: make_unique<shd :: colmena :: PasadaGota>(reloj() , k)) ;
-
-			distancias.push_back(todas.back().get()) ;
-
-		}
-
-		// el líquido lee de cada gota lo lejos que queda : su anillo la sigue. Va antes que las
-		// gotas, que se pintan encima
-
-		pasadas_.push_back(std :: make_unique<shd :: colmena :: PasadaLiquido>(distancias)) ;
-
-		for (auto & g : todas) { pasadas_.push_back(std :: move(g)) ; }
-
-		// los racimos sin gota (pasado max_gotas), encima del líquido
-
-		if (racimos_ > gotas_) { pasadas_.push_back(std :: make_unique<shd :: colmena :: PasadaRacimos>()) ; }
+		pasadas_.push_back(std :: move(los_racimos)) ;
 
 		if (std :: getenv("SHD_BANCO_GPU")) {
 
@@ -1055,9 +1040,7 @@ public:
 
 			for (std :: size_t i = 0 ; i < pasadas_.size() ; i++) {
 
-				const bool gota = i >= 1 && i <= gotas_ ;
-
-				banco_->nombrar(i , gota ? "gota " + std :: to_string(i - 1) : std :: string(pasadas_[i]->nombre())) ;
+				banco_->nombrar(i , pasadas_[i]->nombre()) ;
 
 				pasadas_[i]->medir(banco_.get() , primer_tramo(i)) ;
 
@@ -1101,9 +1084,9 @@ public:
 
 		cuenta_++ ;
 
-		if ((guion_ && !guion_choque_) || cuenta_ == 1) { colocar(ancho , alto) ; }
+		if ((guion_ && !guion_choque_ && !guion_borde_) || cuenta_ == 1) { colocar(ancho , alto) ; }
 
-		const Raton ahora_raton = guion_choque_ ? raton_choque(ancho , alto) : raton ;
+		const Raton ahora_raton = guion_choque_ || guion_borde_ ? raton_choque(ancho , alto) : raton ;
 
 		agarrar(ancho , alto , ahora_raton) ;
 
@@ -1128,7 +1111,7 @@ public:
 
 		piezas_.assign(vistas.begin() , vistas.end()) ;
 
-		choque_->separar(escena_ , rust :: Slice<shd :: colmena :: Nodo>(nodos_.data() , nodos_.size()) , static_cast<std :: uint32_t>(agarrado_ + 1) , rust :: Slice<const std :: uint32_t>(piezas.data() , piezas.size())) ;
+		choque_->separar(escena_ , rust :: Slice<shd :: colmena :: Nodo>(nodos_.data() , nodos_.size()) , static_cast<std :: uint32_t>(agarrado_ + 1) , rust :: Slice<const std :: uint32_t>(piezas.data() , piezas.size()) , dt) ;
 
 		if (!uniforme_) {
 
@@ -1247,10 +1230,6 @@ private:
 
 	std :: vector<std :: uint32_t> celdas_ ;
 
-	// las gotas, de los primeros racimos hasta max_gotas; los demás, rígidos, en la pasada de los racimos
-
-	std :: uint32_t gotas_ ;
-
 	std :: uint32_t racimos_ ;
 
 	std :: vector<std :: unique_ptr<shd :: colmena :: Pasada>> pasadas_ ;
@@ -1259,7 +1238,7 @@ private:
 
 	std :: vector<std :: uint32_t> aristas_ ;
 
-	// la pieza de cada racimo : el líquido funde las gotas de una pieza en una burbuja
+	// la pieza de cada racimo : el líquido funde las burbujas de una pieza en una
 
 	std :: vector<std :: uint32_t> piezas_ ;
 
@@ -1313,6 +1292,11 @@ private:
 
 	const bool guion_choque_ = guion_ && std :: strcmp(std :: getenv("SHD_NODOS_GUION") , "choque") == 0 ;
 
+	// SHD_NODOS_GUION=borde : el ratón lleva el primero más allá del borde derecho, lo tiene ahí
+	// aplastado y lo suelta (como choque, pero contra la vista)
+
+	const bool guion_borde_ = guion_ && std :: strcmp(std :: getenv("SHD_NODOS_GUION") , "borde") == 0 ;
+
 	float choque_desde_[2] = { 0 , 0 } ;
 
 	float choque_hasta_[2] = { 0 , 0 } ;
@@ -1333,9 +1317,9 @@ private:
 
 			choque_desde_[1] = nodos_[choque_de_.first].y ;
 
-			choque_hasta_[0] = nodos_[choque_de_.second].x ;
+			choque_hasta_[0] = guion_borde_ ? static_cast<float>(ancho) * 0.5f / escena_.escala + 60.0f : nodos_[choque_de_.second].x ;
 
-			choque_hasta_[1] = nodos_[choque_de_.second].y ;
+			choque_hasta_[1] = guion_borde_ ? nodos_[choque_de_.first].y : nodos_[choque_de_.second].y ;
 
 			r.toques = 1 ;
 
@@ -1371,6 +1355,35 @@ private:
 	// su ritmo, y la primera, a ratos, contra el borde derecho
 
 	void colocar(std :: uint32_t ancho , std :: uint32_t alto) {
+
+		// SHD_COLMENA_POS=<x,y;x,y;…> : cada racimo en ese sitio (mundo), para repetir una escena
+		if (const char * texto = std :: getenv("SHD_COLMENA_POS") ; texto && !guion_) {
+
+			std :: string resto(texto) ;
+
+			for (std :: size_t i = 0 ; i < nodos_.size() && !resto.empty() ; i++) {
+
+				const std :: size_t punto = resto.find(';') ;
+
+				const std :: string par = resto.substr(0 , punto) ;
+
+				const std :: size_t coma = par.find(',') ;
+
+				if (coma != std :: string :: npos) {
+
+					nodos_[i].x = static_cast<float>(std :: atof(par.substr(0 , coma).c_str())) ;
+
+					nodos_[i].y = static_cast<float>(std :: atof(par.substr(coma + 1).c_str())) ;
+
+				}
+
+				resto = punto == std :: string :: npos ? std :: string() : resto.substr(punto + 1) ;
+
+			}
+
+			return ;
+
+		}
 
 		const float t = guion_ ? static_cast<float>(cuenta_) / 60.0f : 0.0f ;
 
@@ -1408,7 +1421,7 @@ private:
 
 	}
 
-	// Arrastrar mueve la gota, sin salir de la ventana más de lo que se puede aplastar
+	// Arrastrar mueve el racimo, sin salir de la ventana más de lo que se puede aplastar
 
 	void agarrar(std :: uint32_t ancho , std :: uint32_t alto , const Raton & raton) {
 

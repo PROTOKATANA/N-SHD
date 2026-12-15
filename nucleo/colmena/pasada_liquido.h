@@ -4,32 +4,30 @@
 
 # include <string>
 
-# include <vector>
-
-# include "distancia_gota.h"
-
 # include "pasada.h"
+
+# include "pasada_racimos.h"
 
 namespace shd :: colmena {
 
-// Los enlaces como un líquido (una gota alrededor de cada nodo, unida a sus
-// vecinos por cuellos que se estrechan en el medio). Es un campo de distancia :
-// unión suave (smin polinómica) de una gota por nodo y una cápsula fina por
-// enlace, evaluado en un quad que cubre la caja del grafo. El color se mezcla
-// con el mismo factor de la smin : cada cuello pasa del color de un nodo al del
-// otro. En la colmena cada nodo es una gota, y su gota en el líquido es un anillo
-// que la sigue, como la del vórtice de nodos
+// Los enlaces como un líquido (una burbuja alrededor de cada racimo, unida a sus
+// vecinos por canales con cuellos). Es un campo de distancia : unión suave
+// (smin polinómica) de una burbuja por racimo y un tubo por canal, evaluado en
+// un quad que cubre la caja de la escena. El color se mezcla con el mismo factor
+// de la smin : cada cuello pasa del color del canal al de la burbuja. La burbuja
+// de cada racimo son sus celdas deformadas con su gelatina, crecidas lo que asoma
+// su anillo : las lee del cbuffer de la pasada de los racimos
 
 class PasadaLiquido : public Pasada {
 
 public:
 
-	// `gotas`, la de cada nodo, en su orden (la del nodo 0 primero), hasta max_gotas : la gota
-	// de cada nodo es un anillo alrededor de ella, que sigue su forma. No son suyas : quien las
-	// crea las mantiene vivas mientras viva esta. `con_rejilla` en false : la lista completa en
-	// cada píxel, para comparar lo que se pinta con y sin rejilla
+	// `racimos`, la pasada que deforma las celdas : no es suya, quien la crea la mantiene viva
+	// mientras viva esta, y va después (se pinta encima, y su cbuffer se rellena al subir).
+	// `con_rejilla` en false : la lista completa en cada píxel, para comparar lo que se pinta con y
+	// sin rejilla
 
-	explicit PasadaLiquido(std :: vector<const DistanciaGota *> gotas , bool con_rejilla = true) ;
+	explicit PasadaLiquido(const PasadaRacimos & racimos , bool con_rejilla = true) ;
 
 	~PasadaLiquido() override ;
 
@@ -49,13 +47,13 @@ private:
 
 	LiquidoGpu liquido_{} ;
 
-	std :: vector<const DistanciaGota *> gotas_ ;
+	const PasadaRacimos & racimos_ ;
 
 	bool con_rejilla_ ;
 
-	// la distancia que tiene atada el pintado de cada gota : cambia si la gota se rehace
+	// el cbuffer de los racimos que tiene atado el pintado
 
-	std :: vector<Diligent :: IBuffer *> atadas_ ;
+	Diligent :: IBuffer * atado_ = nullptr ;
 
 	bool hay_ = false ;
 

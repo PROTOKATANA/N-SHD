@@ -7,15 +7,12 @@
 //! Aquí, la forma (`forma_colmena`), dónde cae cada celda alrededor del centro de su nodo, que es su
 //! centro de masa (`centros`), y el cbuffer `RacimosGpu` que lee la pintura de los racimos.
 
-use std::collections::HashMap;
-
 use super::color_rgba;
-use super::liquido::MAX_GOTAS;
+use super::gelatina::{Gelatinas, apotema_pegada};
 use super::puente::{Escena, Nodo, RacimosGpu};
 
 /// Racimos que caben en el cbuffer de los racimos (Katana, 2026-11-27: 128, para que quepan los
-/// grupos de pestañas de CORTEX). Los primeros `MAX_GOTAS` los pinta su gota; los demás, sin gota,
-/// la pasada de los racimos, rígidos, sobre el círculo que les pone el líquido.
+/// grupos de pestañas de CORTEX). Todos con su gelatina.
 pub const MAX_RACIMOS: usize = 128;
 
 /// Celdas que caben en el cbuffer, entre todos los racimos.
@@ -185,45 +182,10 @@ pub fn radio_racimo(celdas: u32) -> f32 {
     (celdas as f32 * paso_x * paso_y / std::f32::consts::PI).sqrt()
 }
 
-/// La media de min(ρ², 1) en la forma del racimo, con ρ en radios de su gota desde su centro de
-/// masa: en un disco de radio 1, 0,5. Con ella el arrastre de la gota tira del borde y empuja el
-/// núcleo sin mover su centro de masa (`GotaGpu.racimo`); con el 0,5 del disco de nodos, en un
-/// racimo el tirón no sumaba cero y corría la gota mientras se arrastraba. Sin celdas, el disco.
-pub fn rho2_medio(celdas: u32) -> f32 {
-    if celdas == 0 {
-        return 0.5;
-    }
-    // cada celda, pegada a sus vecinas, muestreada en una rejilla de LADO × LADO sobre su caja
-    const LADO: usize = 64;
-    let unidad = radio_racimo(celdas);
-    let apotema = (CELDA.alto * ANCHO + CELDA.separacion) * 0.5 / unidad;
-    let punta = apotema / ANCHO;
-    let (mut suma, mut cuenta) = (0.0_f64, 0_u64);
-    for c in centros(celdas, CELDA.alto, CELDA.separacion) {
-        for iy in 0..LADO {
-            for ix in 0..LADO {
-                let u = [
-                    (ix as f32 + 0.5) / LADO as f32 * 2.0 - 1.0,
-                    (iy as f32 + 0.5) / LADO as f32 * 2.0 - 1.0,
-                ];
-                let p = [u[0] * apotema, u[1] * punta];
-                // el hexágono con la punta arriba: lados verticales a la apotema, y los inclinados
-                if p[0].abs() > apotema || p[0].abs() * 0.5 + p[1].abs() * ANCHO > apotema {
-                    continue;
-                }
-                let x = [c[0] / unidad + p[0], c[1] / unidad + p[1]];
-                suma += f64::from((x[0] * x[0] + x[1] * x[1]).min(1.0));
-                cuenta += 1;
-            }
-        }
-    }
-    (suma / cuenta.max(1) as f64) as f32
-}
-
-/// Las formas ya tejidas, por número de celdas: tejer una cuesta, y cada fotograma pide las mismas.
+/// La gelatina de cada racimo, de un fotograma al siguiente (`gelatina`).
 #[derive(Debug, Default)]
 pub struct EstadoRacimos {
-    formas: HashMap<u32, Vec<[f32; 2]>>,
+    gelatinas: Gelatinas,
 }
 
 /// Ver el puente.
@@ -233,32 +195,30 @@ pub fn estado_racimos() -> Box<EstadoRacimos> {
 
 impl EstadoRacimos {
     /// Ver el puente.
-    pub fn rellenar(&mut self, escena: &Escena, nodos: &[Nodo], r: &mut RacimosGpu) -> bool {
+    pub fn rellenar(&mut self, escena: &Escena, nodos: &[Nodo], ahora: f64, r: &mut RacimosGpu) -> bool {
         let factor = if escena.factor_radio > 0.0 {
             escena.factor_radio
         } else {
             1.0
         };
         let alto = CELDA.alto * factor;
-        r.forma = [alto, alto * ANCHO, CELDA.esquina * factor, 0.0];
+        r.forma = [alto, alto * ANCHO, CELDA.esquina * factor, apotema_pegada(factor)];
         let cuantos = (escena.cuenta_nodos as usize).min(nodos.len()).min(MAX_RACIMOS);
+        let escena = Escena {
+            cuenta_nodos: cuantos as u32,
+            ..*escena
+        };
+        let deformadas = self.gelatinas.avanzar(&escena, nodos, ahora);
         let mut usadas = 0;
-        for (i, n) in nodos[..cuantos].iter().enumerate() {
-            // los que tienen gota los pinta ella, deformados con el líquido
-            let bien = i >= MAX_GOTAS && n.x.is_finite() && n.y.is_finite();
-            let celdas = if bien {
-                (n.celdas as usize).min(MAX_CELDAS - usadas)
-            } else {
-                0
-            };
-            let forma = self
-                .formas
-                .entry(n.celdas)
-                .or_insert_with(|| centros(n.celdas, CELDA.alto, CELDA.separacion));
+        for (i, (n, d)) in nodos.iter().zip(&deformadas).enumerate() {
+            let celdas = d.as_ref().map_or(0, |d| d.centros.len().min(MAX_CELDAS - usadas));
             r.racimos[i] = [usadas as u32, celdas as u32, 0, 0];
             r.colores[i] = color_rgba(n.rgba);
-            for (k, c) in forma.iter().take(celdas).enumerate() {
-                r.celdas[usadas + k] = [n.x + c[0] * factor, n.y + c[1] * factor, i as f32, 0.0];
+            if let Some(d) = d {
+                for (k, (c, l)) in d.centros.iter().zip(&d.lineales).take(celdas).enumerate() {
+                    r.celdas[usadas + k] = [c[0], c[1], i as f32, 0.0];
+                    r.lineales[usadas + k] = [l[0][0], l[0][1], l[1][0], l[1][1]];
+                }
             }
             usadas += celdas;
         }
@@ -341,60 +301,42 @@ mod tests {
         );
     }
 
-    #[test]
-    fn el_rho2_medio_es_el_de_su_forma() {
-        assert_eq!(rho2_medio(0), 0.5, "sin celdas, el disco");
-        // el hexágono de 7, casi un disco; uno de 2, alargado, más lejos de su centro
-        assert!((rho2_medio(7) - 0.5).abs() < 0.03, "{}", rho2_medio(7));
-        assert!(rho2_medio(2) > rho2_medio(7), "{} {}", rho2_medio(2), rho2_medio(7));
-        for n in 1..=20 {
-            let r = rho2_medio(n);
-            assert!(r > 0.45 && r < 0.7, "{n}: {r}");
-        }
-    }
-
+    /// Los racimos van seguidos en el cbuffer, cada uno con sus celdas y su color, y en reposo sin
+    /// deformar; un nodo sin celdas no ocupa ninguna.
     #[test]
     fn rellena_los_racimos_seguidos() {
-        let con_gota = Nodo {
-            x: 0.0,
+        let nodo = |x: f32, rgba: u32, celdas: u32| Nodo {
+            x,
             y: 0.0,
-            radio: 30.0,
-            rgba: 0xffff_ffff,
-            celdas: 4,
+            radio: radio_racimo(celdas),
+            rgba,
+            celdas,
         };
-        let mut nodos = vec![con_gota; MAX_GOTAS];
-        nodos.extend([
-            Nodo {
-                x: 0.0,
-                y: 0.0,
-                radio: 30.0,
-                rgba: 0xff00_00ff,
-                celdas: 5,
-            },
-            Nodo {
-                x: 100.0,
-                y: 0.0,
-                radio: 20.0,
-                rgba: 0x00ff_00ff,
-                celdas: 3,
-            },
-        ]);
+        let nodos = [
+            nodo(0.0, 0xff00_00ff, 5),
+            nodo(200.0, 0xffff_ffff, 0),
+            nodo(400.0, 0x00ff_00ff, 3),
+        ];
         let e = Escena {
             escala: 1.0,
             factor_radio: 1.0,
-            cuenta_nodos: nodos.len() as u32,
+            cuenta_nodos: 3,
             ..Escena::default()
         };
         let mut r = RacimosGpu::vacio();
-        assert!(EstadoRacimos::default().rellenar(&e, &nodos, &mut r));
-        // los que tienen gota no llevan celdas aquí: las pinta su gota
-        let (a, b) = (MAX_GOTAS, MAX_GOTAS + 1);
-        assert_eq!(r.cuenta, [8.0, nodos.len() as f32, 0.0, 0.0]);
-        assert_eq!(r.racimos[0], [0, 0, 0, 0]);
-        assert_eq!(r.racimos[a], [0, 5, 0, 0]);
-        assert_eq!(r.racimos[b], [5, 3, 0, 0]);
-        assert_eq!(r.celdas[5][2], b as f32, "su racimo");
-        assert!(r.celdas[5][0] > 50.0, "junto a su nodo");
-        assert_eq!(r.colores[b], [0.0, 1.0, 0.0, 1.0]);
+        let mut estado = EstadoRacimos::default();
+        assert!(estado.rellenar(&e, &nodos, 0.0, &mut r));
+        assert!(estado.rellenar(&e, &nodos, 0.5, &mut r));
+        assert_eq!(r.cuenta, [8.0, 3.0, 0.0, 0.0]);
+        assert_eq!(
+            (r.racimos[0], r.racimos[1], r.racimos[2]),
+            ([0, 5, 0, 0], [5, 0, 0, 0], [5, 3, 0, 0])
+        );
+        assert_eq!(r.celdas[5][2], 2.0, "su racimo");
+        assert!(r.celdas[5][0] > 350.0, "junto a su nodo");
+        assert_eq!(r.colores[2], [0.0, 1.0, 0.0, 1.0]);
+        for l in &r.lineales[..8] {
+            assert!((l[0] - 1.0).abs() < 1e-4 && (l[3] - 1.0).abs() < 1e-4 && l[1].abs() < 1e-4 && l[2].abs() < 1e-4);
+        }
     }
 }

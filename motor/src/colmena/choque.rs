@@ -7,10 +7,24 @@
 //! Dos hexágonos iguales con la punta arriba se solapan si la diferencia de sus centros cae dentro
 //! de un hexágono del doble de tamaño (su suma de Minkowski); con la separación, de apotema el paso
 //! entre celdas. Salir de él por la cara más cercana es lo mínimo que hay que moverlos.
+//!
+//! El arrastrado va hacia donde lo pone la unión (el ratón, o su sitio de encaje) sin saltar: en
+//! tramos de un cuarto de celda, y en cada uno aparta lo que toca (Katana, 2026-12-06: «en ningún caso
+//! puede haber superposición»). Antes se ponía de golpe donde tocaba, y de un fotograma al siguiente
+//! saltaba casi dos celdas (al encajar en otro sitio), y lo que pillaba a fondo salía de golpe por
+//! donde quedaba más cerca, a veces por el otro lado: se veían pasar uno a través del otro. Ahora
+//! no se mete en lo que encuentra: se desliza por su borde y lo rodea ([`CEDE`]); y si lo encuentra
+//! de frente, sin nada que lo desvíe, va por su borde hacia el lado de donde quiere ir.
+//!
+//! Los bordes de la vista se cuentan desde la burbuja de cada racimo (su gota con su anillo), no
+//! desde sus hexágonos: si no, la burbuja asomaba siempre por fuera (Katana, 2026-12-05). Arrastrando,
+//! el racimo puede ir contra el borde y su gota se aplasta; al soltarlo, retrocede hasta que su
+//! burbuja cabe, para no quedarse aplastado ([`RETIRADA`]).
 
 use std::collections::HashMap;
 
 use super::camara::vista;
+use super::liquido::borde_burbuja;
 use super::puente::{Escena, Nodo};
 use super::racimo::{ANCHO, CELDA, centros};
 
@@ -21,6 +35,27 @@ pub const PASADAS: usize = 8;
 /// Lo que se mueve un nodo al volver a la vista sin contar como devuelto por el borde (mundo): los
 /// redondeos.
 const HOLGURA_BORDE: f32 = 0.01;
+
+/// 1/s: lo deprisa que retrocede de los bordes una pieza que se suelta contra ellos: cada segundo le
+/// queda e^-RETIRADA de lo que le faltaba, así que arranca deprisa y llega suave.
+pub const RETIRADA: f32 = 12.0;
+
+/// 1/s: lo deprisa que el arrastrado va hacia donde lo pone la unión: cada segundo le queda e^-SEGUIR
+/// de lo que le faltaba (en 40 ms, un tercio), así que no salta y llega suave.
+pub const SEGUIR: f32 = 25.0;
+
+/// En pasos entre celdas: lo más que avanza el arrastrado de una vez, entre dos repasos del choque.
+/// Menos de media celda: lo que toca, lo toca por el lado por el que llega.
+const TRAMO: f32 = 0.25;
+
+/// De 0 a 1: lo que cede el arrastrado de lo que se solapa con otro (lo demás lo cede el otro). Del
+/// todo: lo rodea sin moverlo (Katana, 2026-12-06: «(A) rodee (B)»). Si no cediera nada, lo que
+/// encuentra de frente lo llevaría por delante todo el camino.
+const CEDE: f32 = 1.0;
+
+/// De 0 a 1: lo que tiene que avanzar un tramo del arrastrado, de lo que quería, para no contar como
+/// atascado de frente contra otro.
+const ATASCO: f32 = 0.5;
 
 /// Lo que dos racimos se pueden tocar sin contar como solape (mundo): apartarlos justo hasta tocarse
 /// deja redondeos de unas cienmilésimas que, sin esto, no acaban nunca.
@@ -37,10 +72,15 @@ const NORMALES: [[f32; 2]; 6] = [
     [0.5, -ANCHO],
 ];
 
-/// Lo que guarda el choque de un fotograma al siguiente: las celdas de cada racimo ya tejidas.
+/// Lo que guarda el choque de un fotograma al siguiente: las celdas de cada racimo ya tejidas, y
+/// dónde quedó cada nodo (de ahí sale el arrastrado, también el primer fotograma que se arrastra).
 #[derive(Debug, Default)]
 pub struct ChoqueRacimos {
     formas: HashMap<u32, Vec<[f32; 2]>>,
+    quedaron: Vec<[f32; 2]>,
+    /// Por qué lado rodea el arrastrado lo que tiene de frente (1, a la izquierda de donde lo
+    /// devuelve; -1, a la derecha; 0, aún ninguno): el mismo mientras lo arrastra, para no ir y venir.
+    rodeo: f32,
 }
 
 /// Ver el puente.
@@ -48,21 +88,49 @@ pub fn choque_racimos() -> Box<ChoqueRacimos> {
     Box::default()
 }
 
-/// Un racimo para el choque: sus celdas alrededor de su nodo (mundo) y lo que cubre desde su centro.
+/// Un racimo para el choque: sus celdas alrededor de su nodo (mundo), lo que cubre desde su centro y
+/// la caja de su burbuja, respecto de su centro (x0, y0, x1, y1).
 struct Racimo {
     celdas: Vec<[f32; 2]>,
     radio: f32,
+    caja: [f32; 4],
+}
+
+/// La caja de la burbuja de un racimo, respecto de su centro: sus celdas pegadas a sus vecinas
+/// (los lados, a su apotema; las puntas, arriba y abajo, a su radio) y lo que asoma su anillo.
+fn caja_burbuja(celdas: &[[f32; 2]], radio: f32, factor: f32) -> [f32; 4] {
+    let apotema = (CELDA.alto * ANCHO + CELDA.separacion) * 0.5 * factor;
+    let punta = apotema / ANCHO;
+    let borde = borde_burbuja(radio, factor);
+    let mut caja = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for c in celdas {
+        caja = [
+            caja[0].min(c[0]),
+            caja[1].min(c[1]),
+            caja[2].max(c[0]),
+            caja[3].max(c[1]),
+        ];
+    }
+    [
+        caja[0] - apotema - borde,
+        caja[1] - punta - borde,
+        caja[2] + apotema + borde,
+        caja[3] + punta + borde,
+    ]
 }
 
 impl ChoqueRacimos {
     /// Ver el puente. Aparta los racimos que se superponen. `arrastrado`: el índice + 1 del que lleva
-    /// el cursor (0, ninguno). Ese no se mueve, salvo contra uno que el borde acaba de devolver,
-    /// porque ese no tiene adónde ir: entonces cede él. Con la vista de la escena, un racimo que un
+    /// el cursor (0, ninguno). Ese, con su pieza, va de donde quedó hacia donde está ahora en `nodos`
+    /// (donde lo pone la unión), con [`SEGUIR`], en tramos ([`TRAMO`]), y lo que toca lo rodea:
+    /// cede él ([`CEDE`]), y si queda atascado de frente, va por el borde de lo que tiene delante. Con la vista de la escena, un racimo que un
     /// choque mueve vuelve a ella con toda su pieza (en nodos, los que ya estaban fuera no se tocaban;
     /// aquí, una pieza que quedaba fuera se quedaba así para siempre). Los nodos
     /// sin celdas no chocan. `piezas`, la pieza de cada racimo (`UnionRacimos::piezas`): se aparta la
-    /// pieza entera, y los de una misma pieza no chocan. Devuelve si quedaron sin superponerse.
-    pub fn separar(&mut self, escena: &Escena, nodos: &mut [Nodo], arrastrado: u32, piezas: &[u32]) -> bool {
+    /// pieza entera, y los de una misma pieza no chocan. Con la vista, las piezas que no se arrastran
+    /// y cuya burbuja asoma por un borde retroceden hacia dentro durante `dt` segundos ([`RETIRADA`]).
+    /// Devuelve si quedaron sin superponerse.
+    pub fn separar(&mut self, escena: &Escena, nodos: &mut [Nodo], arrastrado: u32, piezas: &[u32], dt: f32) -> bool {
         let n = (escena.cuenta_nodos as usize).min(nodos.len());
         // la pieza de cada racimo (`UnionRacimos::piezas`); sin ella, cada uno la suya
         let pieza: Vec<usize> = (0..n).map(|k| piezas.get(k).map_or(k, |&p| p as usize)).collect();
@@ -86,27 +154,119 @@ impl ChoqueRacimos {
                     .or_insert_with(|| centros(p.celdas, CELDA.alto, CELDA.separacion));
                 let celdas: Vec<[f32; 2]> = forma.iter().map(|c| [c[0] * factor, c[1] * factor]).collect();
                 let radio = celdas.iter().map(|c| c[0].hypot(c[1])).fold(0.0, f32::max) + CELDA.alto * 0.5 * factor;
-                Some(Racimo { celdas, radio })
+                let caja = caja_burbuja(&celdas, p.radio, factor);
+                Some(Racimo { celdas, radio, caja })
             })
             .collect();
-        let radios: Vec<f32> = racimos.iter().map(|r| r.as_ref().map_or(0.0, |r| r.radio)).collect();
+        let cajas: Vec<Option<[f32; 4]>> = racimos.iter().map(|r| r.as_ref().map(|r| r.caja)).collect();
         // la apotema de la suma de dos celdas: el paso entre dos vecinas
         let paso = (CELDA.alto * ANCHO + CELDA.separacion) * factor;
         let v = vista(escena);
-        let mut movidos = vec![false; n];
-        let mut acotados = vec![false; n];
-        for _ in 0..PASADAS {
-            let solapes = apartar(nodos, &racimos, &pieza, paso, arrastrado, &acotados, &mut movidos);
-            let fuera = match v {
-                Some(v) => acotar(nodos, &radios, &pieza, &movidos, arrastrado, v, &mut acotados),
-                None => false,
-            };
-            if !solapes && !fuera {
-                return true;
-            }
+        // lo que se soltó contra un borde, hacia dentro, poco a poco; antes que el choque, que no
+        // deja que lo que retrocede se meta en otro
+        if let Some(v) = v {
+            retirar(nodos, &cajas, &pieza, arrastrado, v, dt);
         }
-        false
+        // el arrastrado (con su pieza), de vuelta a donde quedó, y de ahí hacia donde lo pone la unión
+        let destino = arrastrado.map(|k| [nodos[k].x, nodos[k].y]);
+        let quedo = |k: usize| {
+            self.quedaron
+                .get(k)
+                .copied()
+                .filter(|q| q[0].is_finite() && q[1].is_finite())
+        };
+        let (tramo, tramos) = match (arrastrado, arrastrado.and_then(quedo)) {
+            (Some(k), Some(antes)) if racimos[k].is_some() && self.quedaron.len() == n => {
+                let falta = [nodos[k].x - antes[0], nodos[k].y - antes[1]];
+                mover_pieza(nodos, &pieza, k, [-falta[0], -falta[1]]);
+                let queda = (-SEGUIR * dt.max(0.0)).exp();
+                // lo que le queda, si es menos que los redondeos, lo hace ya: si no, no llega nunca
+                let parte = if falta[0].hypot(falta[1]) * queda <= HOLGURA_CHOQUE {
+                    1.0
+                } else {
+                    1.0 - queda
+                };
+                let avance = [falta[0] * parte, falta[1] * parte];
+                let tramos = (avance[0].hypot(avance[1]) / (TRAMO * paso)).ceil().max(1.0) as usize;
+                ([avance[0] / tramos as f32, avance[1] / tramos as f32], tramos)
+            }
+            _ => ([0.0, 0.0], 1),
+        };
+        let mut separados = true;
+        let largo = tramo[0].hypot(tramo[1]);
+        for _ in 0..tramos {
+            let (Some(k), Some(destino)) = (arrastrado, destino) else {
+                separados = repasar(nodos, &racimos, &cajas, &pieza, paso, arrastrado, v);
+                continue;
+            };
+            let antes = [nodos[k].x, nodos[k].y];
+            mover_pieza(nodos, &pieza, k, tramo);
+            separados = repasar(nodos, &racimos, &cajas, &pieza, paso, arrastrado, v);
+            let hecho = [nodos[k].x - antes[0], nodos[k].y - antes[1]];
+            if largo <= 0.0 || hecho[0] * tramo[0] + hecho[1] * tramo[1] >= ATASCO * largo * largo {
+                continue;
+            }
+            // atascado de frente: lo que lo devolvió es la normal de lo que tiene delante; va por su
+            // borde, de lado, hacia donde está su destino (y si está justo detrás, por el lado de
+            // siempre)
+            let vuelta = [nodos[k].x - antes[0] - tramo[0], nodos[k].y - antes[1] - tramo[1]];
+            let l = vuelta[0].hypot(vuelta[1]);
+            if l <= HOLGURA_CHOQUE {
+                continue;
+            }
+            let normal = [vuelta[0] / l, vuelta[1] / l];
+            let falta = [destino[0] - nodos[k].x, destino[1] - nodos[k].y];
+            let lado = normal[0] * falta[1] - normal[1] * falta[0];
+            if self.rodeo == 0.0 || lado.abs() > 0.25 * falta[0].hypot(falta[1]) {
+                self.rodeo = if lado < 0.0 { -1.0 } else { 1.0 };
+            }
+            let de_lado = [-normal[1] * self.rodeo * largo, normal[0] * self.rodeo * largo];
+            mover_pieza(nodos, &pieza, k, de_lado);
+            separados = repasar(nodos, &racimos, &cajas, &pieza, paso, arrastrado, v);
+        }
+        if arrastrado.is_none() {
+            self.rodeo = 0.0;
+        }
+        self.quedaron = nodos.iter().map(|p| [p.x, p.y]).collect();
+        separados
     }
+}
+
+/// Mueve `d` la pieza del racimo `k`.
+fn mover_pieza(nodos: &mut [Nodo], pieza: &[usize], k: usize, d: [f32; 2]) {
+    for m in 0..nodos.len() {
+        if pieza[m] == pieza[k] {
+            nodos[m].x += d[0];
+            nodos[m].y += d[1];
+        }
+    }
+}
+
+/// Aparta lo que se superpone y devuelve a la vista lo apartado ([`PASADAS`] veces como mucho).
+/// Devuelve si quedaron sin superponerse ni fuera.
+fn repasar(
+    nodos: &mut [Nodo],
+    racimos: &[Option<Racimo>],
+    cajas: &[Option<[f32; 4]>],
+    pieza: &[usize],
+    paso: f32,
+    arrastrado: Option<usize>,
+    v: Option<[f32; 4]>,
+) -> bool {
+    let n = nodos.len();
+    let mut movidos = vec![false; n];
+    let mut acotados = vec![false; n];
+    for _ in 0..PASADAS {
+        let solapes = apartar(nodos, racimos, pieza, paso, arrastrado, &acotados, &mut movidos);
+        let fuera = match v {
+            Some(v) => acotar(nodos, cajas, pieza, &movidos, v, &mut acotados),
+            None => false,
+        };
+        if !solapes && !fuera {
+            return true;
+        }
+    }
+    false
 }
 
 /// Si `d` cae dentro del hexágono de apotema `paso` centrado en el origen (con la holgura).
@@ -223,8 +383,8 @@ fn apartar(
             let (wa, wb) = match (acotada(pa), acotada(pb)) {
                 (false, true) => (1.0, 0.0),
                 (true, false) => (0.0, 1.0),
-                _ if del_arrastrado(pa) => (0.0, 1.0),
-                _ if del_arrastrado(pb) => (1.0, 0.0),
+                _ if del_arrastrado(pa) => (CEDE, 1.0 - CEDE),
+                _ if del_arrastrado(pb) => (1.0 - CEDE, CEDE),
                 _ => (0.5, 0.5),
             };
             for k in 0..n {
@@ -245,26 +405,91 @@ fn apartar(
     solapes
 }
 
-/// Devuelve a la vista, con todo su racimo dentro, los nodos que un choque apartó (el arrastrado
-/// lo lleva `UnionRacimos`), con su pieza entera, y marca en `acotados` los que movió más que la
-/// holgura. Devuelve si movió alguno.
+/// Lo que hay que mover (x, y) la caja `c` (mundo) para que quepa en la vista `v`: hasta el borde
+/// por el que asoma; si no cabe, a su centro.
+fn hacia_dentro(c: [f32; 4], v: [f32; 4]) -> [f32; 2] {
+    let eje = |desde: f32, hasta: f32, v0: f32, v1: f32| {
+        if hasta - desde > v1 - v0 {
+            (v0 + v1 - desde - hasta) * 0.5
+        } else if desde < v0 {
+            v0 - desde
+        } else if hasta > v1 {
+            v1 - hasta
+        } else {
+            0.0
+        }
+    };
+    [eje(c[0], c[2], v[0], v[2]), eje(c[1], c[3], v[1], v[3])]
+}
+
+/// Las piezas que no se arrastran y cuya burbuja asoma por un borde de la vista `v`, hacia dentro:
+/// la parte de lo que les falta que toca en `dt` segundos ([`RETIRADA`]), o todo si es poco. Así lo
+/// que se suelta contra un borde retrocede y su gota deja de aplastarse. Devuelve si movió alguna.
+fn retirar(
+    nodos: &mut [Nodo],
+    cajas: &[Option<[f32; 4]>],
+    pieza: &[usize],
+    arrastrado: Option<usize>,
+    v: [f32; 4],
+    dt: f32,
+) -> bool {
+    let parte = 1.0 - (-RETIRADA * dt.max(0.0)).exp();
+    let mut movido = false;
+    let mut hechas: Vec<usize> = Vec::new();
+    for k in 0..nodos.len() {
+        let p = pieza[k];
+        if hechas.contains(&p) || arrastrado.is_some_and(|a| pieza[a] == p) {
+            continue;
+        }
+        hechas.push(p);
+        // la caja de toda la pieza, en mundo
+        let mut caja: Option<[f32; 4]> = None;
+        for m in (0..nodos.len()).filter(|&m| pieza[m] == p) {
+            if let Some(c) = cajas[m] {
+                let (x, y) = (nodos[m].x, nodos[m].y);
+                let c = [x + c[0], y + c[1], x + c[2], y + c[3]];
+                caja = Some(caja.map_or(c, |a| [a[0].min(c[0]), a[1].min(c[1]), a[2].max(c[2]), a[3].max(c[3])]));
+            }
+        }
+        let Some(caja) = caja else { continue };
+        let falta = hacia_dentro(caja, v);
+        if falta[0] == 0.0 && falta[1] == 0.0 {
+            continue;
+        }
+        let paso = if falta[0].abs().max(falta[1].abs()) <= HOLGURA_BORDE {
+            falta
+        } else {
+            [falta[0] * parte, falta[1] * parte]
+        };
+        for m in (0..nodos.len()).filter(|&m| pieza[m] == p) {
+            nodos[m].x += paso[0];
+            nodos[m].y += paso[1];
+        }
+        movido = true;
+    }
+    movido
+}
+
+/// Devuelve a la vista, con toda su burbuja dentro, los nodos que un choque apartó, con su pieza
+/// entera (también el arrastrado, que cede al rodear lo que toca), y marca en `acotados` los que movió
+/// más que la holgura. Devuelve si movió alguno.
 fn acotar(
     nodos: &mut [Nodo],
-    radios: &[f32],
+    cajas: &[Option<[f32; 4]>],
     pieza: &[usize],
     movidos: &[bool],
-    arrastrado: Option<usize>,
     v: [f32; 4],
     acotados: &mut [bool],
 ) -> bool {
     let mut movido = false;
     for k in 0..nodos.len() {
-        if !movidos[k] || arrastrado.is_some_and(|a| pieza[a] == pieza[k]) {
+        if !movidos[k] {
             continue;
         }
-        let (r, p) = (radios[k], nodos[k]);
-        let (x, y) = (acotar_eje(p.x, v[0] + r, v[2] - r), acotar_eje(p.y, v[1] + r, v[3] - r));
-        let (mx, my) = (x - p.x, y - p.y);
+        let Some(c) = cajas[k] else { continue };
+        let p = nodos[k];
+        let [mx, my] = hacia_dentro([p.x + c[0], p.y + c[1], p.x + c[2], p.y + c[3]], v);
+        let (x, y) = (p.x + mx, p.y + my);
         if mx.abs() <= HOLGURA_BORDE && my.abs() <= HOLGURA_BORDE {
             (nodos[k].x, nodos[k].y) = (x, y);
             continue;
@@ -281,15 +506,6 @@ fn acotar(
     movido
 }
 
-/// `x` dentro de [desde, hasta]; si no cabe, en medio.
-fn acotar_eje(x: f32, desde: f32, hasta: f32) -> f32 {
-    if desde <= hasta {
-        x.clamp(desde, hasta)
-    } else {
-        (desde + hasta) * 0.5
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,7 +514,7 @@ mod tests {
         Nodo {
             x,
             y,
-            radio: 1.0,
+            radio: super::super::racimo::radio_racimo(celdas),
             rgba: 0xffff_ffff,
             celdas,
         }
@@ -340,7 +556,7 @@ mod tests {
     #[test]
     fn dos_que_se_superponen_se_apartan_hasta_tocarse() {
         let mut nodos = [nodo(0.0, 0.0, 7), nodo(10.0, 0.0, 7)];
-        assert!(ChoqueRacimos::default().separar(&escena(2), &mut nodos, 0, &[]));
+        assert!(ChoqueRacimos::default().separar(&escena(2), &mut nodos, 0, &[], 0.0));
         assert!(sin_superponerse(&nodos));
         // a medias : su punto medio no se mueve
         assert!(
@@ -358,24 +574,108 @@ mod tests {
     fn los_que_no_se_superponen_no_cambian() {
         let mut nodos = [nodo(0.0, 0.0, 5), nodo(400.0, 0.0, 3)];
         let antes = nodos;
-        assert!(ChoqueRacimos::default().separar(&escena(2), &mut nodos, 0, &[]));
+        assert!(ChoqueRacimos::default().separar(&escena(2), &mut nodos, 0, &[], 0.0));
         assert_eq!(nodos, antes);
     }
 
+    /// El arrastrado, encima de otro, cede él: el otro no se mueve.
     #[test]
-    fn el_arrastrado_no_se_mueve() {
+    fn el_arrastrado_cede_y_el_otro_no_se_mueve() {
         let mut nodos = [nodo(0.0, 0.0, 10), nodo(20.0, 5.0, 3)];
-        ChoqueRacimos::default().separar(&escena(2), &mut nodos, 1, &[]);
-        assert_eq!((nodos[0].x, nodos[0].y), (0.0, 0.0));
+        ChoqueRacimos::default().separar(&escena(2), &mut nodos, 1, &[], 0.0);
+        assert_eq!((nodos[1].x, nodos[1].y), (20.0, 5.0));
         assert!(sin_superponerse(&nodos));
+    }
+
+    /// Arrastrado a través de otro, a cualquier velocidad y de frente o de lado, con la unión
+    /// recolocándolo de encaje en encaje: lo rodea. En ningún fotograma se superponen, ni sus nodos
+    /// ni lo que se dibuja de ellos (la gelatina de cada uno); el otro no se mueve, y el arrastrado
+    /// acaba al otro lado, donde lo lleva el ratón.
+    #[test]
+    fn arrastrado_a_traves_de_otro_lo_rodea() {
+        use super::super::gelatina::Gelatinas;
+        use super::super::union::union_racimos;
+        let e = Escena {
+            escala: 1.0,
+            factor_radio: 1.0,
+            cuenta_nodos: 2,
+            ancho: 1600,
+            alto: 1000,
+            ..Escena::default()
+        };
+        // lo que se meten dos celdas dibujadas (de lado a lado, alto · ancho; con las esquinas
+        // redondeadas, menos): el menor solape por los ejes de sus lados
+        let poligono = |c: [f32; 2], l: &[[f32; 2]; 2]| -> Vec<[f32; 2]> {
+            (0..6)
+                .map(|k| {
+                    let a = (30.0 + 60.0 * k as f32).to_radians();
+                    let q = [CELDA.alto * 0.5 * a.cos(), CELDA.alto * 0.5 * a.sin()];
+                    [
+                        c[0] + l[0][0] * q[0] + l[0][1] * q[1],
+                        c[1] + l[1][0] * q[0] + l[1][1] * q[1],
+                    ]
+                })
+                .collect()
+        };
+        let solape = |a: &[[f32; 2]], b: &[[f32; 2]]| {
+            let mut m = f32::MAX;
+            for p in [a, b] {
+                for k in 0..6 {
+                    let e = [p[(k + 1) % 6][0] - p[k][0], p[(k + 1) % 6][1] - p[k][1]];
+                    let n = [-e[1], e[0]];
+                    let pr = |q: &[[f32; 2]]| {
+                        q.iter()
+                            .map(|v| (v[0] * n[0] + v[1] * n[1]) / n[0].hypot(n[1]))
+                            .fold((f32::MAX, f32::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)))
+                    };
+                    let ((a0, a1), (b0, b1)) = (pr(a), pr(b));
+                    m = m.min(a1.min(b1) - a0.max(b0));
+                }
+            }
+            m
+        };
+        for v in [100.0_f32, 400.0, 1000.0] {
+            for y in [0.0, 15.0, 40.0] {
+                let mut nodos = [nodo(-300.0, y, 7), nodo(0.0, 0.0, 10)];
+                let (mut u, mut c, mut g) = (union_racimos(), ChoqueRacimos::default(), Gelatinas::default());
+                let dt: f32 = 1.0 / 60.0;
+                let mut raton: f32 = -300.0;
+                let mut t: f32 = 0.0;
+                while t < 600.0 / v + 1.0 {
+                    raton = (raton + v * dt).min(300.0);
+                    (nodos[0].x, nodos[0].y) = (raton, y);
+                    u.unir(&e, &mut nodos, 1, false, dt);
+                    let piezas = u.piezas(2);
+                    c.separar(&e, &mut nodos, 1, &piezas, dt);
+                    assert!(sin_superponerse(&nodos), "v {v} y {y} t {t}");
+                    let d = g.avanzar(&e, &nodos, f64::from(t));
+                    let (Some(a), Some(b)) = (&d[0], &d[1]) else {
+                        panic!("con celdas")
+                    };
+                    for (ca, la) in a.centros.iter().zip(&a.lineales) {
+                        for (cb, lb) in b.centros.iter().zip(&b.lineales) {
+                            let s = solape(&poligono(*ca, la), &poligono(*cb, lb));
+                            assert!(s < 1.0, "v {v} y {y} t {t}: lo dibujado se mete {s}");
+                        }
+                    }
+                    t += dt;
+                }
+                assert_eq!((nodos[1].x, nodos[1].y), (0.0, 0.0), "el otro no se mueve");
+                assert!(
+                    (nodos[0].x - 300.0).abs() < 1.0,
+                    "al otro lado, en el ratón: {}",
+                    nodos[0].x
+                );
+            }
+        }
     }
 
     #[test]
     fn encima_exacto_se_apartan_igual_siempre() {
         let mut a = [nodo(0.0, 0.0, 3), nodo(0.0, 0.0, 3)];
         let mut b = a;
-        ChoqueRacimos::default().separar(&escena(2), &mut a, 0, &[]);
-        ChoqueRacimos::default().separar(&escena(2), &mut b, 0, &[]);
+        ChoqueRacimos::default().separar(&escena(2), &mut a, 0, &[], 0.0);
+        ChoqueRacimos::default().separar(&escena(2), &mut b, 0, &[], 0.0);
         assert_eq!(a, b);
         assert!(sin_superponerse(&a));
     }
@@ -387,7 +687,7 @@ mod tests {
             .collect();
         let mut choque = ChoqueRacimos::default();
         for _ in 0..20 {
-            if choque.separar(&escena(6), &mut nodos, 0, &[]) {
+            if choque.separar(&escena(6), &mut nodos, 0, &[], 0.0) {
                 break;
             }
         }
@@ -404,11 +704,82 @@ mod tests {
         let mut nodos = [nodo(0.0, 0.0, 7), nodo(150.0, 0.0, 7)];
         let mut choque = ChoqueRacimos::default();
         for _ in 0..20 {
-            if choque.separar(&e, &mut nodos, 1, &[]) {
+            if choque.separar(&e, &mut nodos, 1, &[], 0.0) {
                 break;
             }
         }
         let v = vista(&e).expect("hay vista");
         assert!(nodos.iter().all(|p| p.x >= v[0] && p.x <= v[2]));
+    }
+
+    /// Una vista de 400 × 300 a escala 1 (mundo de -200 a 200 y de -150 a 150).
+    fn con_vista(cuantos: u32) -> Escena {
+        Escena {
+            ancho: 400,
+            alto: 300,
+            ..escena(cuantos)
+        }
+    }
+
+    /// La caja de la burbuja de `p`, en mundo.
+    fn burbuja(p: &Nodo) -> [f32; 4] {
+        let celdas = centros(p.celdas, CELDA.alto, CELDA.separacion);
+        let c = caja_burbuja(&celdas, p.radio, 1.0);
+        [p.x + c[0], p.y + c[1], p.x + c[2], p.y + c[3]]
+    }
+
+    fn cabe(c: [f32; 4], v: [f32; 4]) -> bool {
+        let h = 1e-2;
+        c[0] >= v[0] - h && c[1] >= v[1] - h && c[2] <= v[2] + h && c[3] <= v[3] + h
+    }
+
+    /// Lo que se suelta contra un borde retrocede poco a poco, sin saltar, hasta que su burbuja (no
+    /// solo sus hexágonos) cabe en la vista: su gota deja de aplastarse.
+    #[test]
+    fn al_soltarlo_contra_el_borde_retrocede_hasta_que_su_burbuja_cabe() {
+        let e = con_vista(1);
+        let v = vista(&e).expect("hay vista");
+        let mut nodos = [nodo(190.0, 0.0, 7)];
+        assert!(!cabe(burbuja(&nodos[0]), v));
+        let mut choque = ChoqueRacimos::default();
+        choque.separar(&e, &mut nodos, 0, &[], 1.0 / 60.0);
+        let falta = 190.0 - (v[2] - (burbuja(&nodos[0])[2] - nodos[0].x));
+        assert!(
+            nodos[0].x < 190.0 && nodos[0].x > 190.0 - falta * 0.5,
+            "un paso, no de golpe: {}",
+            nodos[0].x
+        );
+        for _ in 0..60 {
+            choque.separar(&e, &mut nodos, 0, &[], 1.0 / 60.0);
+        }
+        assert!(cabe(burbuja(&nodos[0]), v), "{:?} en {v:?}", burbuja(&nodos[0]));
+        // y ahí se queda
+        let x = nodos[0].x;
+        choque.separar(&e, &mut nodos, 0, &[], 1.0 / 60.0);
+        assert_eq!(nodos[0].x, x);
+    }
+
+    /// Mientras se arrastra, contra el borde se queda: es su gota la que se aplasta.
+    #[test]
+    fn arrastrado_contra_el_borde_no_retrocede() {
+        let e = con_vista(1);
+        let mut nodos = [nodo(190.0, 0.0, 7)];
+        let mut choque = ChoqueRacimos::default();
+        for _ in 0..30 {
+            choque.separar(&e, &mut nodos, 1, &[], 1.0 / 60.0);
+        }
+        assert_eq!(nodos[0].x, 190.0);
+    }
+
+    /// Lo que aparta un choque vuelve a la vista con toda su burbuja dentro, no solo sus hexágonos.
+    #[test]
+    fn lo_que_aparta_un_choque_queda_con_su_burbuja_dentro() {
+        let e = con_vista(2);
+        let v = vista(&e).expect("hay vista");
+        // el 1, junto al borde derecho, y el 0, arrastrado encima de él
+        let mut nodos = [nodo(120.0, 0.0, 7), nodo(140.0, 0.0, 7)];
+        let mut choque = ChoqueRacimos::default();
+        choque.separar(&e, &mut nodos, 1, &[], 0.0);
+        assert!(cabe(burbuja(&nodos[1]), v), "{:?} en {v:?}", burbuja(&nodos[1]));
     }
 }

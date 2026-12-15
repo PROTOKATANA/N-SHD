@@ -4,7 +4,6 @@
 
 # include <utility>
 
-# include <vector>
 
 # include "PipelineState.h"
 
@@ -16,11 +15,7 @@
 
 # include "computo.h"
 
-# include "gota_comun.h"
-
 # include "gpu.h"
-
-# include "numero_hlsl.h"
 
 # include "pipeline_comun.h"
 
@@ -50,11 +45,20 @@ cbuffer Liquido {
   float4 cuenta;          // oscurecer, nodos, enlaces, filas de la rejilla
   float4 rejilla;         // x0, y0, lado de celda (mundo), columnas
   float4 nodos[256];      // x, y, radio que se ve (mundo), radio del enlace (mundo)
-  float4 colores[256];    // rgb, y en a el radio (mundo) de la rejilla de su gota; 0, sin gota
+  float4 colores[256];    // rgb, y en a el radio (mundo) de su racimo, envuelto en su burbuja; 0, sin racimo
   uint4 aristas[256];     // dos enlaces por elemento: (a0, b0, a1, b1)
   uint4 celdas[256];      // por celda: inicio (16 bits bajos) y cuántos (16 altos)
   uint4 indices[3068];    // dos elementos de 16 bits por uint: nodo i, o enlace nodos + e
   float4 anillo;          // lo que asoma el anillo alrededor de cada gota (radios), 0, 0, 0
+};
+// el de la pasada de los racimos (RacimosGpu) : sus celdas, deformadas con su gelatina
+cbuffer Racimos {
+  float4 r_forma;         // alto de una celda, su ancho, el radio de sus esquinas, la apotema pegada
+  float4 r_cuenta;        // celdas, racimos, 0, 0
+  float4 r_colores[128];
+  uint4 r_racimos[128];   // la primera celda de cada racimo y cuántas
+  float4 r_celdas[512];   // cada celda : su centro (x, y, mundo), su racimo, 0
+  float4 r_lineales[512]; // cada celda : su deformación lineal, por filas
 };
 struct Entrada { float4 Position : SV_POSITION; float2 Mundo : TEXCOORD0; };
 
@@ -62,19 +66,71 @@ struct Entrada { float4 Position : SV_POSITION; float2 Mundo : TEXCOORD0; };
 // Se escribe como min(a, b) menos el redondeo, no como lerp(b, a, h) - ...:
 // con b = 1e9 (el campo vacío) el lerp resta números grandes y en float32
 // redondea la distancia a múltiplos de 64 (un disco de borde duro).
+// Unión suave cúbica : la del cuello. La cuadrática (smin) es continua en la pendiente pero no en la
+// curvatura : donde un tubo sale rasante de su burbuja, casi paralelo a ella, el cuello se fundía en
+// una franja que acababa en esquina viva; con la cúbica, en curva (Katana, 2026-12-05). Abulta k / 6,
+// no k / 4 : con el mismo k, los cuellos salen algo más finos (con más k, la franja volvía)
+float smin3(float a, float b, float k, out float h) {
+  h = saturate(0.5 + 0.5 * (b - a) / k);
+  float m = max(k - abs(a - b), 0.0) / k;
+  return min(a, b) - m * m * m * k / 6.0;
+}
+
 float smin(float a, float b, float k, out float h) {
   h = saturate(0.5 + 0.5 * (b - a) / k);
   float m = max(k - abs(a - b), 0.0) / k;
   return min(a, b) - m * m * k * 0.25;
 }
 
-// La gota de un nodo, negativa dentro. Cada gota (colores.a, el radio de su rejilla) es un
-// anillo alrededor de ella, a lo que asoma : no un círculo, sino la gota con su forma,
-// aplastada contra un borde o contra otra gota. Como el vórtice de nodos. Lo lejos que queda
-// cada una, en lejos_de_la_gota, delante (distancias_hlsl)
+// La distancia a un hexágono deformado (convexo, sus seis vértices en orden), negativa dentro :
+// la del lado más cercano; dentro, si queda a la izquierda de todos
+float hexagono_deformado(float2 p, float2 v[6]) {
+  float d = 1e18;
+  bool dentro = true;
+  [unroll] for (uint k = 0u; k < 6u; ++k) {
+    float2 a = v[k];
+    float2 e = v[(k + 1u) % 6u] - a;
+    float2 w = p - a;
+    float2 b = w - e * saturate(dot(w, e) / max(dot(e, e), 1e-12));
+    d = min(d, dot(b, b));
+    dentro = dentro && (e.x * w.y - e.y * w.x) >= 0.0;
+  }
+  return dentro ? -sqrt(d) : sqrt(d);
+}
+
+// La burbuja de un nodo, negativa dentro. La de un racimo (colores.a, su radio) son sus celdas
+// pegadas a sus vecinas, deformadas con su gelatina, crecidas lo que asoma su anillo (Katana,
+// 2026-12-06) : su distancia exacta, sin rejillas, sin partículas y sin bultos. Las celdas se unen
+// con la smin cúbica, de una apotema : rellena las muescas entre las puntas de las del borde, y la
+// burbuja va en curva de una a otra, sin esquinas. Solo abulta en esas muescas, y menos que la
+// holgura de la burbuja (HOLGURA_BURBUJA, en la red). Una celda que queda más lejos que la más cercana
+// más la fusión no cambia nada : se salta
 float gota_nodo(float2 p, uint e) {
   float r = colores[e].a;
-  if (r > 0.0) return (lejos_de_la_gota(e, (p - nodos[e].xy) / r) - anillo.x) * r;
+  if (r > 0.0) {
+    uint4 rac = r_racimos[e];
+    float apotema = r_forma.w;
+    float k = apotema;
+    // lo más lejos que llega un vértice de una celda desde su centro, con la deformación acotada
+    // (determinante de 0,3 a 3) : su punta por la mayor escala de la celda
+    float punta = apotema * 1.1547005;
+    float d = 1e9;
+    for (uint c = rac.x; c < rac.x + rac.y; ++c) {
+      float2 centro = r_celdas[c].xy;
+      float4 l = r_lineales[c];
+      float escala = sqrt(dot(l, l));
+      if (length(p - centro) - punta * escala > d + k) continue;
+      float2 v[6];
+      [unroll] for (uint j = 0u; j < 6u; ++j) {
+        float ang = radians(30.0 + 60.0 * float(j));
+        float2 q = punta * float2(cos(ang), sin(ang));
+        v[j] = centro + float2(dot(l.xy, q), dot(l.zw, q));
+      }
+      float h;
+      d = smin3(hexagono_deformado(p, v), d, k, h);
+    }
+    return d - anillo.x * r;
+  }
   // el ancla de un puente, en medio de varios racimos de una pieza : no es una gota, su cuello se
   // funde con la burbuja de su pieza
   if (r < 0.0) return 1e9;
@@ -172,7 +228,7 @@ float4 main(in Entrada i) : SV_TARGET {
         }
         // si su pieza no está en la celda, la gota sola : leer su distancia cuesta, solo entonces
         if (!hay) g = gota_nodo(p, x);
-        c = smin(g, c, forma.z * nodos[x].z, h);
+        c = smin3(g, c, forma.z * nodos[x].z, h);
         colc = lerp(colc, gc, h);
       }
       if (c < de) { de = c; cole = colc; }
@@ -192,44 +248,6 @@ float4 main(in Entrada i) : SV_TARGET {
   return float4(col * (1.0 - cuenta.x), forma.w * cobertura);
 })" ;
 
-// Lo lejos que queda cada gota (DistanciaGota) : en radios, en su rejilla de M × M celdas de ± VISTA
-// radios alrededor de su nodo, entre las cuatro celdas de alrededor; fuera, lo del borde más lo que queda.
-// Un buffer por gota, distancia_0 para la del nodo 0 y así hasta MAX_GOTAS : se atan sin copiar, y
-// el pintado lee lo que la gota dejó en el mismo fotograma, como en nodos
-
-std :: string distancias_hlsl() {
-
-	std :: string s ;
-
-	for (Uint32 k = 0 ; k < max_gotas() ; k++) {
-
-		const std :: string b = "distancia_" + std :: to_string(k) ;
-
-		s += "StructuredBuffer<float> " + b + ";\n" ;
-
-		s += "float lejos_" + std :: to_string(k) + "(int i, float2 f) { return lerp(lerp(" + b + "[i], " + b + "[i + 1], f.x), lerp(" + b + "[i + int(M)], " + b + "[i + int(M) + 1], f.x), f.y); }\n" ;
-
-	}
-
-	s += "float lejos_de_la_gota(uint e, float2 q) {\n" ;
-
-	s += "  float2 g = (q + VISTA) / (2.0 * VISTA / float(M)) - 0.5;\n" ;
-
-	// fuera de la rejilla, lo del borde más lo que queda hasta él : continuo, sin el salto a lejos que
-	// cortaba en recto el cuello que aún se fundía con la gota
-
-	s += "  float2 borde = clamp(g, 0.0, float(M) - 1.001);\n  float fuera = length(g - borde) * (2.0 * VISTA / float(M));\n" ;
-
-	s += "  int2 a = int2(floor(borde));\n  float2 f = borde - float2(a);\n  int i = a.y * int(M) + a.x;\n  switch (e) {\n" ;
-
-	for (Uint32 k = 0 ; k < max_gotas() ; k++) { s += "    case " + std :: to_string(k) + "u: return lejos_" + std :: to_string(k) + "(i, f) + fuera;\n" ; }
-
-	s += "  }\n  return 1e3;\n}\n" ;
-
-	return s ;
-
-}
-
 }  // namespace
 
 // Pipeline y cbuffer del líquido, en un dispositivo
@@ -243,11 +261,6 @@ struct PasadaLiquido :: Pipelines {
 	RefCntAutoPtr<IShaderResourceBinding> binding ;
 
 	RefCntAutoPtr<IBuffer> uniforme ;
-
-	// mientras una gota no existe en el dispositivo (o su nodo no está), esta ocupa su sitio :
-	// lejos en toda la rejilla, sin anillo
-
-	RefCntAutoPtr<IBuffer> lejana ;
 
 	bool crear(const Gpu & gpu , IBuffer * camara , std :: string & error) {
 
@@ -275,10 +288,7 @@ struct PasadaLiquido :: Pipelines {
 
 		shader.Desc.ShaderType = SHADER_TYPE_PIXEL ;
 
-		// la rejilla de la distancia de cada gota : la de lo cerca (CercaGota)
-		const std :: string ps_fuente = "#define M " + std :: to_string(lado_canal) + "u\n#define VISTA " + numero_hlsl(desc_gota().vista) + "\n" + distancias_hlsl() + liquido_ps ;
-
-		shader.Source = ps_fuente.c_str() ;
+		shader.Source = liquido_ps ;
 
 		gpu.device->CreateShader(shader , &ps) ;
 
@@ -300,33 +310,9 @@ struct PasadaLiquido :: Pipelines {
 
 		if (!uniforme) { return gpu_fallo(error , "No se pudo crear el uniform del liquido") ; }
 
-		BufferDesc d_lejana ;
-
-		d_lejana.Name = "Colmena liquido sin gota" ;
-
-		d_lejana.Usage = USAGE_IMMUTABLE ;
-
-		d_lejana.BindFlags = BIND_SHADER_RESOURCE ;
-
-		d_lejana.Mode = BUFFER_MODE_STRUCTURED ;
-
-		d_lejana.ElementByteStride = sizeof(float) ;
-
-		d_lejana.Size = static_cast<Uint64>(lado_canal) * lado_canal * sizeof(float) ;
-
-		d_lejana.ImmediateContextMask = gpu.mascara ;
-
-		const std :: vector<float> lejos(static_cast<std :: size_t>(lado_canal) * lado_canal , 1e3f) ;
-
-		BufferData datos(lejos.data() , d_lejana.Size) ;
-
-		gpu.device->CreateBuffer(d_lejana , &datos , &lejana) ;
-
-		if (!lejana) { return gpu_fallo(error , "No se pudo crear la distancia lejana del liquido") ; }
-
 		GraphicsPipelineStateCreateInfo pso = gpu_pso_mezcla("Colmena liquido") ;
 
-		// la distancia de la gota se ata después (cambia si la gota se rehace)
+		// los racimos se atan después : su cbuffer lo crea su pasada, al preparar, tras esta
 
 		const ShaderResourceVariableDesc fijas[] = {
 
@@ -364,13 +350,7 @@ struct PasadaLiquido :: Pipelines {
 
 } ;
 
-PasadaLiquido :: PasadaLiquido(std :: vector<const DistanciaGota *> gotas , bool con_rejilla) : gotas_(std :: move(gotas)) , con_rejilla_(con_rejilla) {
-
-	if (gotas_.size() > max_gotas()) { gotas_.resize(max_gotas()) ; }
-
-	atadas_.assign(max_gotas() , nullptr) ;
-
-}
+PasadaLiquido :: PasadaLiquido(const PasadaRacimos & racimos , bool con_rejilla) : racimos_(racimos) , con_rejilla_(con_rejilla) {}
 
 PasadaLiquido :: ~PasadaLiquido() = default ;
 
@@ -384,7 +364,7 @@ bool PasadaLiquido :: preparar(const Gpu & gpu , const Fotograma & f , CamaraGpu
 
 		pipes_ = std :: move(nuevos) ;
 
-		atadas_.assign(max_gotas() , nullptr) ;
+		atado_ = nullptr ;
 
 	}
 
@@ -406,22 +386,15 @@ void PasadaLiquido :: subir(IDeviceContext * ctx , const Fotograma &) {
 
 	ctx->UpdateBuffer(pipes_->uniforme , 0 , sizeof(liquido_) , &liquido_ , RESOURCE_STATE_TRANSITION_MODE_TRANSITION) ;
 
-	// la distancia de cada gota, si cambió (las gotas se crean al preparar, después que esta); la
-	// lejana, mientras no exista
+	// el cbuffer de los racimos, si cambió (su pasada rehace sus pipelines con el dispositivo)
 
-	for (std :: size_t k = 0 ; k < atadas_.size() ; k++) {
+	IBuffer * racimos = racimos_.uniforme() ;
 
-		IBuffer * distancia = k < gotas_.size() && gotas_[k] ? gotas_[k]->distancia_gota() : nullptr ;
+	if (racimos != atado_) {
 
-		if (!distancia) { distancia = pipes_->lejana ; }
+		if (auto * v = pipes_->binding->GetVariableByName(SHADER_TYPE_PIXEL , "Racimos")) { v->Set(racimos) ; }
 
-		if (distancia == atadas_[k]) { continue ; }
-
-		const std :: string nombre = "distancia_" + std :: to_string(k) ;
-
-		if (auto * v = pipes_->binding->GetVariableByName(SHADER_TYPE_PIXEL , nombre.c_str())) { v->Set(gpu_lectura(distancia)) ; }
-
-		atadas_[k] = distancia ;
+		atado_ = racimos ;
 
 	}
 
@@ -429,7 +402,7 @@ void PasadaLiquido :: subir(IDeviceContext * ctx , const Fotograma &) {
 
 void PasadaLiquido :: dibujar(IDeviceContext * ctx , const Fotograma &) {
 
-	if (!hay_) { return ; }
+	if (!hay_ || !atado_) { return ; }
 
 	ctx->SetPipelineState(pipes_->pipeline) ;
 

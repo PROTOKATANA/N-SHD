@@ -13,12 +13,14 @@
 //! caso (Katana, 2026-11-26).
 
 use super::super::puente::{LiquidoGpu, Nodo};
+use super::super::racimo::MAX_RACIMOS;
 use super::super::racimo::{ANCHO, CELDA, centros};
-use super::{ANILLO, FORMA, MAX_GOTAS, MAX_NODOS, mayor, menor};
+use super::{FORMA, MAX_NODOS, mayor, menor};
 
-/// Lo que se ensancha la burbuja aproximada en la CPU sobre sus celdas pegadas y su anillo, en
-/// mundo: el campo de la gota asoma un poco más allá. Mejor pasar por una burbuja que apenas no
-/// toca el canal que dejar uno que se ve tocándola.
+/// Lo que se ensancha la burbuja sobre sus celdas pegadas y su anillo, en mundo: lo que la celda
+/// dibujada de una gelatina puede pasar de sus vértices, al ajustarles una deformación lineal en lo
+/// más aplastado (gelatina.rs). Con ella, la burbuja no sale de la vista, y un canal no pasa sin
+/// absorberse por una burbuja que apenas toca.
 pub const HOLGURA_BURBUJA: f32 = 2.0;
 
 /// Distancia de `p` al segmento de `a` a `b`, y dónde cae en él (0 en `a`, 1 en `b`).
@@ -53,7 +55,7 @@ pub(super) fn hexagono(q: [f32; 2], a: f32) -> f32 {
 }
 
 /// La burbuja de un racimo, aproximada en la CPU: sus celdas, pegadas a sus vecinas, como
-/// hexágonos ensanchados por `borde`; un nodo sin racimo, el círculo de su gota.
+/// hexágonos ensanchados por `borde`; un nodo sin racimo, el círculo de su gota del líquido.
 pub(super) struct Burbuja {
     pub centro: [f32; 2],
     celdas: Vec<[f32; 2]>,
@@ -69,12 +71,9 @@ impl Burbuja {
     pub fn de(i: usize, p: &Nodo, factor: f32, formas: &mut Vec<(u32, Vec<[f32; 2]>)>) -> Self {
         let radio = p.radio * factor;
         let centro = [p.x, p.y];
-        if p.celdas == 0 || i >= MAX_GOTAS {
-            let r = if i < MAX_GOTAS {
-                radio * (1.0 + ANILLO)
-            } else {
-                radio * FORMA.gota
-            } + HOLGURA_BURBUJA * factor;
+        // sin racimo (o de los que no caben en el cbuffer de los racimos), el círculo de su gota
+        if p.celdas == 0 || i >= MAX_RACIMOS {
+            let r = radio * FORMA.gota + HOLGURA_BURBUJA * factor;
             return Burbuja {
                 centro,
                 celdas: vec![centro],
@@ -96,7 +95,7 @@ impl Burbuja {
             .map(|c| [p.x + c[0] * factor, p.y + c[1] * factor])
             .collect();
         let apotema = (CELDA.alto * ANCHO + CELDA.separacion) * 0.5 * factor;
-        let borde = ANILLO * radio + HOLGURA_BURBUJA * factor;
+        let borde = super::borde_burbuja(p.radio, factor);
         let lejos = celdas.iter().fold(0.0, |m, c| mayor(m, distancia(*c, centro)));
         Burbuja {
             centro,

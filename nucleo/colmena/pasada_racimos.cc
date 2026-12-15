@@ -27,16 +27,19 @@ namespace {
 constexpr const char * racimos_comun = R"(
 cbuffer Camara { float4 transform; float4 caja; float4 extra; };
 cbuffer Racimos {
-  float4 forma;           // alto de una celda (de punta a punta), su ancho, el radio de sus esquinas, 0
+  float4 forma;           // alto de una celda (de punta a punta), su ancho, el radio de sus esquinas, la apotema pegada
   float4 cuenta;          // celdas, racimos, 0, 0
   float4 colores[128];    // el de cada racimo : rgba
   uint4 racimos[128];     // la primera celda de cada racimo y cuántas
   float4 celdas[512];     // cada celda : su centro (x, y, mundo), su racimo, 0
+  float4 lineales[512];   // cada celda : su deformación lineal, por filas
 };
 struct Salida { float4 Position : SV_POSITION; float2 Local : TEXCOORD0; nointerpolation float4 Color : COLOR0; };
 )" ;
 
-// Una caja por celda (una instancia), con un margen para el suavizado del borde
+// Una caja por celda (una instancia), con un margen para el suavizado del borde, deformada con su
+// celda : en Local va el punto sin deformar, y el hexágono se mide ahí. La deformación es lineal, así
+// que lo interpolado es exacto, y fwidth sigue la escala de cada eje
 
 constexpr const char * racimos_vs = R"(
 void main(in uint vid : SV_VertexID, in uint celda : SV_InstanceID, out Salida o) {
@@ -44,7 +47,8 @@ void main(in uint vid : SV_VertexID, in uint celda : SV_InstanceID, out Salida o
                          float2(-1,-1), float2(1,1), float2(-1,1) };
   float4 c = celdas[celda];
   float2 local = esquinas[vid] * (float2(forma.y, forma.x) * 0.5 + 2.0);
-  float2 w = c.xy + local;
+  float4 l = lineales[celda];
+  float2 w = c.xy + float2(dot(l.xy, local), dot(l.zw, local));
   float2 ndc = w * transform.xy + transform.zw;
   // Vulkan y GLES recorren la imagen importada desde bordes verticales opuestos.
   o.Position = float4(ndc.x, -ndc.y, 0.0, 1.0);
@@ -148,7 +152,7 @@ struct PasadaRacimos :: Pipelines {
 
 } ;
 
-PasadaRacimos :: PasadaRacimos() : estado_(estado_racimos()) {}
+PasadaRacimos :: PasadaRacimos(Reloj reloj) : reloj_(std :: move(reloj)) , estado_(estado_racimos()) {}
 
 PasadaRacimos :: ~PasadaRacimos() = default ;
 
@@ -164,17 +168,23 @@ bool PasadaRacimos :: preparar(const Gpu & gpu , const Fotograma & f , CamaraGpu
 
 	}
 
-	const rust :: Slice<const Nodo> nodos(f.nodos->data() , f.nodos->size()) ;
-
-	hay_ = estado_->rellenar(f.escena , nodos , racimos_) ;
-
 	return true ;
 
 }
 
-void PasadaRacimos :: subir(IDeviceContext * ctx , const Fotograma &) {
+IBuffer * PasadaRacimos :: uniforme() const { return pipes_ ? pipes_->uniforme.RawPtr() : nullptr ; }
 
-	if (!hay_) { return ; }
+void PasadaRacimos :: subir(IDeviceContext * ctx , const Fotograma & f) {
+
+	// la gelatina avanza aquí, con el turno, no al preparar (quien integra puede preparar y no seguir)
+
+	const rust :: Slice<const Nodo> nodos(f.nodos->data() , f.nodos->size()) ;
+
+	hay_ = estado_->rellenar(f.escena , nodos , reloj_() , racimos_) ;
+
+	// sin racimos, el líquido lee igual el cbuffer : ninguna celda
+
+	if (!hay_) { racimos_.cuenta[0] = 0 ; }
 
 	ctx->UpdateBuffer(pipes_->uniforme , 0 , sizeof(racimos_) , &racimos_ , RESOURCE_STATE_TRANSITION_MODE_TRANSITION) ;
 

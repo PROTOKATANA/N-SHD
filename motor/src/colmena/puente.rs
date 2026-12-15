@@ -5,8 +5,7 @@
 
 use super::camara::camara_de;
 use super::choque::{ChoqueRacimos, choque_racimos};
-use super::gota::{EstadoGota, desc_gota, estado_gota};
-use super::liquido::{max_gotas, rellenar_liquido_en_camara as rellenar_liquido};
+use super::liquido::rellenar_liquido_en_camara as rellenar_liquido;
 use super::racimo::{EstadoRacimos, MAX_RACIMOS, estado_racimos, radio_racimo};
 use super::union::{UnionRacimos, union_racimos};
 
@@ -67,7 +66,7 @@ mod ffi {
         /// x, y, radio que se ve (mundo), su pieza (el número de su primer racimo): las gotas de una
         /// misma pieza se funden en una burbuja.
         nodos: [[f32; 4]; 256],
-        /// rgb, y en a el radio (mundo) de la rejilla de su gota; 0, sin gota: un círculo.
+        /// rgb, y en a el radio (mundo) de su racimo, envuelto en su burbuja; 0, sin racimo: un círculo.
         colores: [[f32; 4]; 256],
         /// Dos enlaces por elemento.
         aristas: [[u32; 4]; 256],
@@ -80,66 +79,11 @@ mod ffi {
         anillo: [f32; 4],
     }
 
-    /// El cbuffer «Gota». Lo que no sea `centro` va relativo al centro del nodo y en múltiplos de su
-    /// radio: en esas unidades vive el líquido.
-    #[derive(Clone, Copy, Debug, Default, PartialEq)]
-    struct GotaGpu {
-        /// dt de cada subpaso (s), tiempo (s), 0, semilla.
-        paso: [f32; 4],
-        /// Lo que tira el arrastre del borde (x, y), la apotema de las celdas ajenas (radios, pegadas),
-        /// cuántas celdas ajenas.
-        inercia: [f32; 4],
-        /// Ancla, freno del ancla, lo que vuelve cada partícula a su sitio en el racimo y lo que frena
-        /// esa vuelta (el cuerpo blando).
-        fuerzas: [f32; 4],
-        /// Cohesión, viscosidad, velocidad máxima, 0.
-        superficie: [f32; 4],
-        /// Los bordes de la vista: x0, y0, x1, y1.
-        bordes: [f32; 4],
-        /// El nodo en el mundo: x, y, radio que se ve; lo que tira la forma del líquido que sale.
-        centro: [f32; 4],
-        /// Las celdas de los otros racimos más cerca de las suyas: x, y (radios), los lados por los
-        /// que tocan otra celda ajena (bits, de 60 en 60 grados desde +x), 0. Su forma
-        /// de verdad, hexágonos pegados, con los que choca el líquido.
-        ajenas: [[f32; 4]; 32],
-        /// Empujones: de dónde vienen (x, y), su fuerza (radios/s²), 0.
-        contactos: [[f32; 4]; 4],
-        /// Subpasos de este fotograma, lo que duró el fotograma (s), 0, 0.
-        ritmo: [f32; 4],
-        /// La forma de la gota, la de su racimo: celdas, la apotema de cada una (radios, las
-        /// celdas pegadas, sin separación), su ρ² medio (`rho2_medio`; sin celdas, el del disco), 0.
-        racimo: [f32; 4],
-        /// Los centros de sus celdas (radios), dos por elemento: (x0, y0, x1, y1).
-        celdas: [[f32; 4]; 32],
-        /// Los hexágonos que se pintan (con su separación): alto, ancho y radio de sus esquinas
-        /// (radios), y lo que se deforman con la gota (en reposo, 0: sólidos).
-        hexagono: [f32; 4],
-        /// El color de sus hexágonos: rgba, de 0 a 1.
-        color: [f32; 4],
-    }
-
-    /// Lo que fija el tamaño de la simulación: va en el HLSL.
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    struct DescGota {
-        particulas: u32,
-        /// Lo más que da un fotograma: cada subpaso dura siempre lo mismo.
-        subpasos: u32,
-        /// Iteraciones de la presión por subpaso: impares.
-        iteraciones: u32,
-        /// Lado de la rejilla de vecinos: una potencia de 2.
-        lado_vecinos: u32,
-        /// Lado del campo que se pinta.
-        lado_campo: u32,
-        /// Alcance de cada partícula, en radios.
-        alcance: f32,
-        /// Lo que mide el campo desde el centro, en radios.
-        vista: f32,
-    }
-
-    /// El cbuffer «Racimos»: los hexágonos de todos los nodos, en mundo. Lo leen la pintura de los
-    /// racimos y el líquido, que los rodea con su forma.
+    /// El cbuffer «Racimos»: los hexágonos de todos los nodos, en mundo, deformados con su gelatina
+    /// (`gelatina`). Lo leen la pintura de los racimos y el líquido, que los envuelve en su burbuja.
     struct RacimosGpu {
-        /// El alto de una celda (de punta a punta), su ancho, el radio de sus esquinas, 0.
+        /// El alto de una celda (de punta a punta), su ancho, el radio de sus esquinas y la apotema de
+        /// una celda pegada a sus vecinas (la de la burbuja).
         forma: [f32; 4],
         /// Celdas, racimos, 0, 0.
         cuenta: [f32; 4],
@@ -149,6 +93,8 @@ mod ffi {
         racimos: [[u32; 4]; 128],
         /// Cada celda: su centro (x, y), su racimo, 0.
         celdas: [[f32; 4]; 512],
+        /// Cada celda: su deformación lineal, por filas (a00, a01, a10, a11); en reposo, la identidad.
+        lineales: [[f32; 4]; 512],
     }
 
     extern "Rust" {
@@ -170,35 +116,20 @@ mod ffi {
             con_rejilla: bool,
         ) -> bool;
 
-        /// El reloj y lo que choca con la gota, de un fotograma al siguiente.
-        type EstadoGota;
-
-        fn estado_gota() -> Box<EstadoGota>;
-
-        /// Rellena `g` para la gota del nodo `indice` (desde 0) en el fotograma de `escena`. `ahora`:
-        /// segundos de un reloj monótono. False si ese nodo no está o no es finito.
-        fn rellenar(
-            self: &mut EstadoGota,
-            escena: &Escena,
-            nodos: &[Nodo],
-            indice: u32,
-            ahora: f64,
-            g: &mut GotaGpu,
-        ) -> bool;
-
-        fn desc_gota() -> DescGota;
-
-        /// Las gotas que el líquido rodea con su anillo: una distancia por gota.
-        fn max_gotas() -> u32;
-
-        /// Las formas de los racimos ya tejidas, de un fotograma al siguiente.
+        /// La gelatina de cada racimo, de un fotograma al siguiente.
         type EstadoRacimos;
 
         fn estado_racimos() -> Box<EstadoRacimos>;
 
-        /// Rellena `racimos` con los hexágonos de cada nodo, alrededor de su centro. False si no hay
-        /// ninguno.
-        fn rellenar(self: &mut EstadoRacimos, escena: &Escena, nodos: &[Nodo], racimos: &mut RacimosGpu) -> bool;
+        /// Simula la gelatina de cada racimo hasta `ahora` (segundos de un reloj monótono) y rellena
+        /// `racimos` con sus hexágonos deformados. False si no hay ninguno.
+        fn rellenar(
+            self: &mut EstadoRacimos,
+            escena: &Escena,
+            nodos: &[Nodo],
+            ahora: f64,
+            racimos: &mut RacimosGpu,
+        ) -> bool;
 
         /// Lo que cubre un racimo de `celdas` desde su centro (mundo): hasta la punta más lejana.
         fn radio_racimo(celdas: u32) -> f32;
@@ -210,13 +141,15 @@ mod ffi {
 
         /// Aparta los racimos que se superponen (`choque`). `arrastrado`, el índice + 1 del que lleva
         /// el cursor; 0, ninguno. `piezas`, las de `UnionRacimos::piezas`: se apartan piezas enteras.
-        /// True si quedaron sin superponerse.
+        /// Lo que no se arrastra y asoma por un borde retrocede durante `dt` segundos. True si
+        /// quedaron sin superponerse.
         fn separar(
             self: &mut ChoqueRacimos,
             escena: &Escena,
             nodos: &mut [Nodo],
             arrastrado: u32,
             piezas: &[u32],
+            dt: f32,
         ) -> bool;
 
         /// Las uniones de los racimos de un fotograma al siguiente.
@@ -249,7 +182,7 @@ mod ffi {
     }
 }
 
-pub use ffi::{CamaraGpu, DescGota, Escena, GotaGpu, LiquidoGpu, Nodo, RacimosGpu};
+pub use ffi::{CamaraGpu, Escena, LiquidoGpu, Nodo, RacimosGpu};
 
 /// Ver el puente.
 fn max_racimos() -> u32 {
@@ -257,12 +190,9 @@ fn max_racimos() -> u32 {
 }
 
 const _: () = assert!(size_of::<CamaraGpu>() == 48);
-// paso, inercia, fuerzas, superficie, bordes, centro; ajenas; contactos; ritmo, racimo; celdas;
-// hexagono, color
-const _: () = assert!(size_of::<GotaGpu>() == 6 * 16 + 32 * 16 + 4 * 16 + 2 * 16 + 32 * 16 + 2 * 16);
 const _: () = assert!(size_of::<LiquidoGpu>() == 48 + 256 * 16 * 3 + 1024 * 4 + 24544 * 2 + 16);
 const _: () = assert!(size_of::<LiquidoGpu>() <= 65536, "un cbuffer mide como mucho 64 KiB");
-const _: () = assert!(size_of::<RacimosGpu>() == 32 + 128 * 16 * 2 + 512 * 16);
+const _: () = assert!(size_of::<RacimosGpu>() == 32 + 128 * 16 * 2 + 512 * 16 * 2);
 const _: () = assert!(
     MAX_RACIMOS == 128 && super::racimo::MAX_CELDAS == 512,
     "los del cbuffer"
@@ -294,6 +224,7 @@ impl RacimosGpu {
             colores: [[0.0; 4]; 128],
             racimos: [[0; 4]; 128],
             celdas: [[0.0; 4]; 512],
+            lineales: [[0.0; 4]; 512],
         })
     }
 }
