@@ -227,6 +227,20 @@ impl ChoqueRacimos {
         if arrastrado.is_none() {
             self.rodeo = 0.0;
         }
+        // el arrastrado que no acabó más cerca de donde lo pone la unión que donde quedó, se queda
+        // donde quedó: ese sitio no se alcanza (dentro de otro que no cede, o entre otro y el borde, en
+        // una esquina), y el choque lo sacaba cada fotograma por otro punto del borde, ninguno más
+        // cerca, y vuelta a empezar: vibraba (Katana, 2026-12-15). Se repasa por si otro se movió
+        // hasta allí en este fotograma.
+        if let (Some(k), Some(destino), Some(antes)) = (arrastrado, destino, arrastrado.and_then(quedo))
+            && self.quedaron.len() == n
+        {
+            let lejos = |p: [f32; 2]| (p[0] - destino[0]).hypot(p[1] - destino[1]);
+            if lejos([nodos[k].x, nodos[k].y]) >= lejos(antes) - HOLGURA_CHOQUE {
+                mover_pieza(nodos, &pieza, k, [antes[0] - nodos[k].x, antes[1] - nodos[k].y]);
+                separados = repasar(nodos, &racimos, &cajas, &pieza, paso, arrastrado, v);
+            }
+        }
         self.quedaron = nodos.iter().map(|p| [p.x, p.y]).collect();
         separados
     }
@@ -781,5 +795,66 @@ mod tests {
         let mut choque = ChoqueRacimos::default();
         choque.separar(&e, &mut nodos, 1, &[], 0.0);
         assert!(cabe(burbuja(&nodos[1]), v), "{:?} en {v:?}", burbuja(&nodos[1]));
+    }
+
+    /// Con el ratón quieto donde el arrastrado no cabe (dentro de otro, o entre otro y el borde en una
+    /// esquina), se recoloca junto al otro y ahí se queda: no vibra. Antes, el choque lo sacaba cada
+    /// fotograma por otro punto del borde del otro, y saltaba entre dos o tres sitios sin parar.
+    #[test]
+    fn con_el_raton_donde_no_cabe_no_vibra() {
+        use super::super::union::union_racimos;
+        let e = Escena {
+            escala: 1.5,
+            ancho: 1280,
+            alto: 720,
+            ..escena(2)
+        };
+        let v = vista(&e).expect("hay vista");
+        // el 0, contra la esquina de arriba a la derecha (el borde lo devuelve) o en medio
+        let mut en_la_esquina = [nodo(v[2], v[1], 7)];
+        let mut choque = ChoqueRacimos::default();
+        for _ in 0..120 {
+            choque.separar(&escena_de(&e, 1), &mut en_la_esquina, 0, &[], 1.0 / 60.0);
+        }
+        for a in [[en_la_esquina[0].x, en_la_esquina[0].y], [0.0, 0.0]] {
+            for i in -4..=4 {
+                for j in -4..=4 {
+                    let raton = [a[0] + i as f32 * 10.0, a[1] + j as f32 * 10.0];
+                    let inicio = [a[0] - 120.0, a[1] + 60.0];
+                    let mut nodos = [nodo(a[0], a[1], 7), nodo(inicio[0], inicio[1], 7)];
+                    let (mut u, mut c) = (union_racimos(), ChoqueRacimos::default());
+                    let mut sitios = Vec::new();
+                    for f in 0..240 {
+                        // el ratón llega en 2 s y se queda; el visor lo lleva sin salir de la vista
+                        let t = (f as f32 / 120.0).min(1.0);
+                        let r = nodos[1].radio * 0.7;
+                        nodos[1].x = (inicio[0] + (raton[0] - inicio[0]) * t).clamp(v[0] + r, v[2] - r);
+                        nodos[1].y = (inicio[1] + (raton[1] - inicio[1]) * t).clamp(v[1] + r, v[3] - r);
+                        u.unir(&e, &mut nodos, 2, false, 1.0 / 60.0);
+                        let piezas = u.piezas(2);
+                        c.separar(&e, &mut nodos, 2, &piezas, 1.0 / 60.0);
+                        if f >= 180 {
+                            sitios.push([nodos[1].x, nodos[1].y]);
+                        }
+                    }
+                    let quieto = sitios
+                        .windows(2)
+                        .all(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) <= 1e-2);
+                    assert!(
+                        quieto,
+                        "vibra con el 0 en {a:?} y el ratón en {raton:?}: {:?}",
+                        &sitios[..4]
+                    );
+                    assert!(sin_superponerse(&nodos), "con el ratón en {raton:?}");
+                }
+            }
+        }
+    }
+
+    fn escena_de(e: &Escena, cuantos: u32) -> Escena {
+        Escena {
+            cuenta_nodos: cuantos,
+            ..*e
+        }
     }
 }
