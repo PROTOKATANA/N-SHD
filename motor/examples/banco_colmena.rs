@@ -1,0 +1,171 @@
+//! Banco de la colmena: µs por fotograma de cada etapa, sin dependencias nuevas.
+//! Uso: `cargo run --release --offline --example banco_colmena` (BANCO_FRAMES para alargar).
+//! Imprime media, p50, p99 y máximo por fotograma, separando el transitorio (los primeros 60
+//! fotogramas) del estado asentado (el resto).
+
+use std::hint::black_box;
+use std::time::Instant;
+
+use shd::colmena::camara::camara_de;
+use shd::colmena::choque::choque_racimos;
+use shd::colmena::liquido::rellenar_liquido_en_camara;
+use shd::colmena::puente::{Escena, LiquidoGpu, Nodo, RacimosGpu};
+use shd::colmena::racimo::{estado_racimos, radio_racimo};
+use shd::colmena::union::union_racimos;
+
+const COLORES: [u32; 6] = [
+    0x89b4_faff,
+    0xf38b_a8ff,
+    0xa6e3_a1ff,
+    0xf9e2_afff,
+    0xcba6_f7ff,
+    0xfab3_87ff,
+];
+
+const TRANSITORIO: usize = 60;
+
+fn colocados(celdas: &[u32], ancho: u32, alto: u32) -> Vec<Nodo> {
+    let escala = 1.5f32;
+    let radio = celdas.iter().map(|&c| radio_racimo(c)).fold(0.0f32, f32::max) * 1.25;
+    let borde_x = ancho as f32 * 0.5 / escala;
+    let borde_y = alto as f32 * 0.5 / escala;
+    let rx = (borde_x - radio * 1.6).max(radio) * 0.8;
+    let ry = (borde_y - radio * 1.6).max(radio) * 0.8;
+    let n = celdas.len() as f32;
+    celdas
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let a = std::f32::consts::TAU * i as f32 / n;
+            Nodo {
+                x: rx * a.cos(),
+                y: ry * a.sin(),
+                radio: radio_racimo(c),
+                rgba: COLORES[i % 6],
+                celdas: c,
+            }
+        })
+        .collect()
+}
+
+fn percentil(ordenados: &[u64], p: usize) -> u64 {
+    if ordenados.is_empty() {
+        return 0;
+    }
+    let k = (p * ordenados.len()).div_ceil(100).max(1);
+    ordenados[k - 1]
+}
+
+fn resumen(nombre: &str, muestras: &[u64]) {
+    if muestras.is_empty() {
+        println!("  {nombre}: sin muestras");
+        return;
+    }
+    let mut o: Vec<u64> = muestras.to_vec();
+    o.sort_unstable();
+    let media = o.iter().sum::<u64>() as f64 / o.len() as f64 / 1000.0;
+    println!(
+        "  {nombre}: media {:.1} p50 {:.1} p99 {:.1} max {:.1} us/fotograma ({} fotogramas)",
+        media,
+        percentil(&o, 50) as f64 / 1000.0,
+        percentil(&o, 99) as f64 / 1000.0,
+        o.last().copied().unwrap_or(0) as f64 / 1000.0,
+        o.len()
+    );
+}
+
+fn correr(nombre: &str, celdas: &[u32], ancho: u32, alto: u32, frames: usize) {
+    let mut nodos = colocados(celdas, ancho, alto);
+    let n = nodos.len();
+    let mut aristas = Vec::new();
+    for i in 0..n.saturating_sub(1) {
+        aristas.push(i as u32);
+        aristas.push(i as u32 + 1);
+    }
+    let escena = Escena {
+        escala: 1.5,
+        factor_radio: 1.0,
+        cuenta_nodos: n as u32,
+        ancho,
+        alto,
+        ..Escena::default()
+    };
+    let mut union = union_racimos();
+    let mut choque = choque_racimos();
+    let mut estado = estado_racimos();
+    let desde = [nodos[0].x, nodos[0].y];
+    let hasta = [nodos[n / 2].x, nodos[n / 2].y];
+    let etapas = [
+        "unir",
+        "piezas",
+        "separar",
+        "piezas_vistas",
+        "liquido",
+        "racimos",
+        "total",
+    ];
+    // ns por fotograma y etapa (la última, el total del fotograma)
+    let mut tiempos: Vec<[u64; 7]> = Vec::with_capacity(frames);
+    let mut sink = 0f32;
+    for f in 0..frames {
+        let ciclo = (f % 240) as f32 / 120.0;
+        let t = if ciclo < 1.0 { ciclo } else { 2.0 - ciclo };
+        nodos[0].x = desde[0] + (hasta[0] - desde[0]) * t;
+        nodos[0].y = desde[1] + (hasta[1] - desde[1]) * t;
+        let mut fila = [0u64; 7];
+        let mut marca = Instant::now();
+        black_box(union.unir(&escena, &mut nodos, 1, false, 1.0 / 60.0));
+        fila[0] = marca.elapsed().as_nanos() as u64;
+        marca = Instant::now();
+        let piezas = black_box(union.piezas(n as u32));
+        fila[1] = marca.elapsed().as_nanos() as u64;
+        marca = Instant::now();
+        black_box(choque.separar(&escena, &mut nodos, 1, &piezas, 1.0 / 60.0));
+        fila[2] = marca.elapsed().as_nanos() as u64;
+        marca = Instant::now();
+        let vistas = black_box(union.piezas_vistas(&escena, &nodos));
+        fila[3] = marca.elapsed().as_nanos() as u64;
+        marca = Instant::now();
+        let mut camara = camara_de(&escena, ancho, alto);
+        let mut liquido = LiquidoGpu::vacio();
+        black_box(rellenar_liquido_en_camara(
+            &escena,
+            &nodos,
+            &aristas,
+            &vistas,
+            &mut liquido,
+            &mut camara,
+            true,
+        ));
+        fila[4] = marca.elapsed().as_nanos() as u64;
+        marca = Instant::now();
+        let mut racimos = RacimosGpu::vacio();
+        black_box(estado.rellenar(&escena, &nodos, &mut racimos));
+        fila[5] = marca.elapsed().as_nanos() as u64;
+        fila[6] = fila[..6].iter().sum();
+        tiempos.push(fila);
+        sink += nodos[0].x;
+    }
+    println!("{nombre}: {} racimos, {frames} fotogramas (sink {:.1})", n, sink);
+    for (fase, rango) in [
+        ("transitorio", 0..TRANSITORIO.min(tiempos.len())),
+        ("asentado", TRANSITORIO.min(tiempos.len())..tiempos.len()),
+    ] {
+        println!(" {fase}:");
+        for (e, nombre_etapa) in etapas.iter().enumerate() {
+            let muestras: Vec<u64> = tiempos[rango.clone()].iter().map(|f| f[e]).collect();
+            resumen(&format!("{nombre_etapa} [{fase}]"), &muestras);
+        }
+    }
+}
+
+fn main() {
+    let frames: usize = std::env::var("BANCO_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600);
+    let patron128 = [1u32, 3, 5, 2, 4];
+    let celdas128: Vec<u32> = (0..128).map(|i| patron128[i % patron128.len()]).collect();
+    correr("peor (128, uno arrastrado)", &celdas128, 1920, 1080, frames);
+    correr("tipico (6, uno arrastrado)", &[5, 3, 10, 7, 2, 4], 900, 600, frames);
+}

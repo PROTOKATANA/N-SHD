@@ -1,0 +1,403 @@
+//! Golden bit a bit de la colmena: escenarios fijos, fotograma a fotograma como el visor
+//! (`EscenaColmena::avanzar` en visor/visor.cc): `unir`, `piezas`, `separar`, `piezas_vistas`,
+//! y después `rellenar_liquido` (en la cámara) y `EstadoRacimos::rellenar`, con vista y `dt` 1/60
+//! (el primer fotograma, 0, como en el visor). Cada fotograma se pliega en un FNV-1a de 64 bits
+//! sobre `to_bits()` de cada f32 y los enteros. Las constantes salen de la base f241346: si un
+//! cambio mueve un solo bit, la constante deja de coincidir y la prueba falla.
+
+use super::camara::camara_de;
+use super::choque::{ChoqueRacimos, choque_racimos};
+use super::liquido::rellenar_liquido_en_camara;
+use super::puente::{CamaraGpu, Escena, LiquidoGpu, Nodo, RacimosGpu};
+use super::racimo::{EstadoRacimos, estado_racimos, radio_racimo};
+use super::union::{UnionRacimos, union_racimos};
+
+const FNV_INICIO: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIMO: u64 = 0x0000_0100_0000_01b3;
+
+fn pliega(h: u64, v: u64) -> u64 {
+    let mut h = h;
+    for b in v.to_le_bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(FNV_PRIMO);
+    }
+    h
+}
+
+fn pliega_f32(h: u64, v: f32) -> u64 {
+    pliega(h, u64::from(v.to_bits()))
+}
+
+fn pliega_u32(h: u64, v: u32) -> u64 {
+    pliega(h, u64::from(v))
+}
+
+/// Una escena fija corriendo como el visor, con su hash acumulado.
+struct Sim {
+    escena: Escena,
+    nodos: Vec<Nodo>,
+    aristas: Vec<u32>,
+    union: Box<UnionRacimos>,
+    choque: Box<ChoqueRacimos>,
+    estado: Box<EstadoRacimos>,
+    hash: u64,
+    fotograma: u32,
+}
+
+impl Sim {
+    fn nueva(nodos: Vec<Nodo>, ancho: u32, alto: u32) -> Sim {
+        let n = nodos.len();
+        let mut aristas = Vec::new();
+        for i in 0..n.saturating_sub(1) {
+            aristas.push(i as u32);
+            aristas.push(i as u32 + 1);
+        }
+        Sim {
+            escena: Escena {
+                centro_x: 0.0,
+                centro_y: 0.0,
+                escala: 1.5,
+                factor_radio: 1.0,
+                cuenta_nodos: n as u32,
+                ancho,
+                alto,
+                ..Escena::default()
+            },
+            nodos,
+            aristas,
+            union: union_racimos(),
+            choque: choque_racimos(),
+            estado: estado_racimos(),
+            hash: FNV_INICIO,
+            fotograma: 0,
+        }
+    }
+
+    fn fijar_factor(&mut self, factor: f32) {
+        self.escena.factor_radio = factor;
+    }
+
+    fn limitar_cache(&mut self, bytes: usize) {
+        self.union.limitar_cache_ranuras(bytes);
+    }
+
+    /// Un fotograma. `destino`, adónde lleva el ratón al arrastrado (mundo), clavado como en
+    /// `agarrar` del visor (el centro, dentro de la ventana); `mayus`, con su pieza.
+    fn paso(&mut self, arrastrado: Option<usize>, destino: Option<[f32; 2]>, mayus: bool) {
+        if let (Some(k), Some(d)) = (arrastrado, destino) {
+            let dentro_x = (self.escena.ancho as f32 * 0.5 / self.escena.escala - self.nodos[k].radio * 0.7).max(0.0);
+            let dentro_y = (self.escena.alto as f32 * 0.5 / self.escena.escala - self.nodos[k].radio * 0.7).max(0.0);
+            self.nodos[k].x = d[0].clamp(-dentro_x, dentro_x);
+            self.nodos[k].y = d[1].clamp(-dentro_y, dentro_y);
+        }
+        let dt = if self.fotograma == 0 { 0.0 } else { 1.0 / 60.0 };
+        let codigo = arrastrado.map_or(0, |k| k as u32 + 1);
+        let movio = self.union.unir(&self.escena, &mut self.nodos, codigo, mayus, dt);
+        let piezas = self.union.piezas(self.nodos.len() as u32);
+        let junto = self.choque.separar(&self.escena, &mut self.nodos, codigo, &piezas, dt);
+        let vistas = self.union.piezas_vistas(&self.escena, &self.nodos);
+        let mut camara: CamaraGpu = camara_de(&self.escena, self.escena.ancho, self.escena.alto);
+        let mut liquido = LiquidoGpu::vacio();
+        let hay_liquido = rellenar_liquido_en_camara(
+            &self.escena,
+            &self.nodos,
+            &self.aristas,
+            &vistas,
+            &mut liquido,
+            &mut camara,
+            true,
+        );
+        let mut racimos = RacimosGpu::vacio();
+        let hay_racimos = self.estado.rellenar(&self.escena, &self.nodos, &mut racimos);
+        let mut h = self.hash;
+        h = pliega(h, u64::from(movio));
+        h = pliega(h, u64::from(junto));
+        h = pliega(h, u64::from(hay_liquido));
+        h = pliega(h, u64::from(hay_racimos));
+        for n in &self.nodos {
+            h = pliega_f32(h, n.x);
+            h = pliega_f32(h, n.y);
+            h = pliega_f32(h, n.radio);
+            h = pliega_u32(h, n.rgba);
+            h = pliega_u32(h, n.celdas);
+        }
+        for p in &piezas {
+            h = pliega_u32(h, *p);
+        }
+        for p in &vistas {
+            h = pliega_u32(h, *p);
+        }
+        for v in camara.transform.iter().chain(&camara.caja).chain(&camara.extra) {
+            h = pliega_f32(h, *v);
+        }
+        for v in liquido
+            .forma
+            .iter()
+            .chain(&liquido.cuenta)
+            .chain(&liquido.rejilla)
+            .chain(&liquido.anillo)
+        {
+            h = pliega_f32(h, *v);
+        }
+        for n in &liquido.nodos {
+            for v in n {
+                h = pliega_f32(h, *v);
+            }
+        }
+        for n in &liquido.colores {
+            for v in n {
+                h = pliega_f32(h, *v);
+            }
+        }
+        for a in &liquido.aristas {
+            for v in a {
+                h = pliega_u32(h, *v);
+            }
+        }
+        for c in &liquido.celdas {
+            for v in c {
+                h = pliega_u32(h, *v);
+            }
+        }
+        for c in &liquido.indices {
+            for v in c {
+                h = pliega_u32(h, *v);
+            }
+        }
+        for v in racimos.forma.iter().chain(&racimos.cuenta) {
+            h = pliega_f32(h, *v);
+        }
+        for c in &racimos.colores {
+            for v in c {
+                h = pliega_f32(h, *v);
+            }
+        }
+        for r in &racimos.racimos {
+            for v in r {
+                h = pliega_u32(h, *v);
+            }
+        }
+        for c in &racimos.celdas {
+            for v in c {
+                h = pliega_f32(h, *v);
+            }
+        }
+        self.hash = h;
+        self.fotograma += 1;
+    }
+}
+
+const COLORES: [u32; 6] = [
+    0x89b4_faff,
+    0xf38b_a8ff,
+    0xa6e3_a1ff,
+    0xf9e2_afff,
+    0xcba6_f7ff,
+    0xfab3_87ff,
+];
+
+fn nodo(x: f32, y: f32, celdas: u32, i: usize) -> Nodo {
+    Nodo {
+        x,
+        y,
+        radio: radio_racimo(celdas),
+        rgba: COLORES[i % 6],
+        celdas,
+    }
+}
+
+/// Como `colocar` del visor sin guion: una elipse que cabe en la ventana.
+fn colocados(celdas: &[u32], ancho: u32, alto: u32) -> Vec<Nodo> {
+    let escala = 1.5f32;
+    let radio = celdas.iter().map(|&c| radio_racimo(c)).fold(0.0f32, f32::max) * 1.25;
+    let borde_x = ancho as f32 * 0.5 / escala;
+    let borde_y = alto as f32 * 0.5 / escala;
+    let rx = (borde_x - radio * 1.6).max(radio) * 0.8;
+    let ry = (borde_y - radio * 1.6).max(radio) * 0.8;
+    let n = celdas.len() as f32;
+    celdas
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let a = std::f32::consts::TAU * i as f32 / n;
+            nodo(rx * a.cos(), ry * a.sin(), c, i)
+        })
+        .collect()
+}
+
+fn tramo(desde: [f32; 2], hasta: [f32; 2], t: f32) -> [f32; 2] {
+    [
+        desde[0] + (hasta[0] - desde[0]) * t,
+        desde[1] + (hasta[1] - desde[1]) * t,
+    ]
+}
+
+/// El arrastrado cruza la escena por encima de los demás y se suelta (6 racimos).
+#[test]
+fn golden_atraviesa_otros_racimos() {
+    let mut sim = Sim::nueva(colocados(&[5, 3, 10, 7, 2, 4], 900, 600), 900, 600);
+    let desde = [sim.nodos[0].x, sim.nodos[0].y];
+    let hasta = [sim.nodos[3].x, sim.nodos[3].y];
+    for f in 0..120 {
+        sim.paso(Some(0), Some(tramo(desde, hasta, f as f32 / 119.0)), false);
+    }
+    for _ in 0..60 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 12807168341505566522, "golden atraviesa");
+}
+
+/// Uno llevado contra una esquina de la vista, tenido ahí y soltado (6 racimos).
+#[test]
+fn golden_contra_una_esquina() {
+    let mut sim = Sim::nueva(colocados(&[5, 3, 10, 7, 2, 4], 900, 600), 900, 600);
+    let desde = [sim.nodos[1].x, sim.nodos[1].y];
+    let esquina = [290.0, 190.0];
+    for f in 0..60 {
+        sim.paso(Some(1), Some(tramo(desde, esquina, f as f32 / 59.0)), false);
+    }
+    for _ in 0..30 {
+        sim.paso(Some(1), Some(esquina), false);
+    }
+    for _ in 0..60 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 14614808321837989432, "golden esquina");
+}
+
+/// Dos cercanos, sin tocarlos: se atraen, encajan y se unen.
+#[test]
+fn golden_se_atraen_y_encajan() {
+    let paso = super::racimo::CELDA.alto * super::racimo::ANCHO + super::racimo::CELDA.separacion;
+    let nodos = vec![nodo(0.0, 0.0, 7, 0), nodo(3.4 * paso, 0.0, 2, 1)];
+    let mut sim = Sim::nueva(nodos, 900, 600);
+    for _ in 0..120 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 13795576928804153778, "golden atraccion");
+}
+
+/// Dos de una celda con el sitio más cercano a unas 1,45 pasos: dentro del alcance (1,5), se atraen.
+#[test]
+fn golden_atraer_a_145_pasos() {
+    let paso = super::racimo::CELDA.alto * super::racimo::ANCHO + super::racimo::CELDA.separacion;
+    let nodos = vec![nodo(0.0, 0.0, 1, 0), nodo(2.45 * paso, 0.0, 1, 1)];
+    let mut sim = Sim::nueva(nodos, 900, 600);
+    for _ in 0..120 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 9772001104518435746, "golden atraer 1,45");
+}
+
+/// Dos de una celda con el sitio más cercano a unas 1,55 pasos: fuera del alcance, no se atraen.
+#[test]
+fn golden_atraer_a_155_pasos() {
+    let paso = super::racimo::CELDA.alto * super::racimo::ANCHO + super::racimo::CELDA.separacion;
+    let nodos = vec![nodo(0.0, 0.0, 1, 0), nodo(2.55 * paso, 0.0, 1, 1)];
+    let mut sim = Sim::nueva(nodos, 900, 600);
+    for _ in 0..120 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 219063145003479509, "golden atraer 1,55");
+}
+
+/// El factor de radio vale otra cosa que 1 y cambia a mitad: el paso, y con él las claves, cambian.
+#[test]
+fn golden_factor_radio_cambiante() {
+    let paso = super::racimo::CELDA.alto * super::racimo::ANCHO + super::racimo::CELDA.separacion;
+    let nodos = vec![
+        nodo(0.0, 0.0, 7, 0),
+        nodo(3.4 * paso, 0.0, 2, 1),
+        nodo(-120.0, 60.0, 4, 2),
+    ];
+    let mut sim = Sim::nueva(nodos, 900, 600);
+    sim.fijar_factor(0.5);
+    for _ in 0..40 {
+        sim.paso(None, None, false);
+    }
+    sim.fijar_factor(1.8);
+    for _ in 0..40 {
+        sim.paso(None, None, false);
+    }
+    sim.fijar_factor(1.0);
+    for _ in 0..40 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 4355542813473054080, "golden factor cambiante");
+}
+
+/// Con un presupuesto de caché bajo solo en pruebas, la caché se vacía una y otra vez: el resultado
+/// es el mismo que sin vaciar.
+#[test]
+fn golden_vaciado_de_cache() {
+    let patron = [3u32, 5, 2, 4, 1, 7];
+    let celdas: Vec<u32> = (0..24).map(|i| patron[i % patron.len()]).collect();
+    let mut sim = Sim::nueva(colocados(&celdas, 900, 600), 900, 600);
+    sim.limitar_cache(8192);
+    let desde = [sim.nodos[5].x, sim.nodos[5].y];
+    let hasta = [sim.nodos[17].x, sim.nodos[17].y];
+    for f in 0..60 {
+        sim.paso(Some(5), Some(tramo(desde, hasta, f as f32 / 59.0)), false);
+    }
+    for _ in 0..30 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 9378425919366755238, "golden vaciado cache");
+}
+
+/// Con Mayús se lleva la pieza entera (los dos ya unidos) y se suelta.
+#[test]
+fn golden_mayus_con_pieza() {
+    let paso = super::racimo::CELDA.alto * super::racimo::ANCHO + super::racimo::CELDA.separacion;
+    let nodos = vec![
+        nodo(0.0, 0.0, 7, 0),
+        nodo(3.4 * paso, 0.0, 2, 1),
+        nodo(-120.0, 60.0, 4, 2),
+    ];
+    let mut sim = Sim::nueva(nodos, 900, 600);
+    for _ in 0..60 {
+        sim.paso(None, None, false);
+    }
+    let desde = [sim.nodos[0].x, sim.nodos[0].y];
+    for f in 0..60 {
+        sim.paso(Some(0), Some(tramo(desde, [100.0, 50.0], f as f32 / 59.0)), true);
+    }
+    for _ in 0..30 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 13632518303698344747, "golden mayus");
+}
+
+/// 24 racimos: uno arrastrado a través de la elipse y soltado.
+#[test]
+fn golden_24_racimos() {
+    let patron = [3u32, 5, 2, 4, 1, 7];
+    let celdas: Vec<u32> = (0..24).map(|i| patron[i % patron.len()]).collect();
+    let mut sim = Sim::nueva(colocados(&celdas, 900, 600), 900, 600);
+    let desde = [sim.nodos[5].x, sim.nodos[5].y];
+    let hasta = [sim.nodos[17].x, sim.nodos[17].y];
+    for f in 0..120 {
+        sim.paso(Some(5), Some(tramo(desde, hasta, f as f32 / 119.0)), false);
+    }
+    for _ in 0..60 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 10604877211099929614, "golden 24");
+}
+
+/// 128 racimos a 1920×1080, uno arrastrado: el peor caso, en pocos fotogramas para que en debug
+/// tarde poco.
+#[test]
+fn golden_128_racimos() {
+    let patron = [1u32, 3, 5, 2, 4];
+    let celdas: Vec<u32> = (0..128).map(|i| patron[i % patron.len()]).collect();
+    let mut sim = Sim::nueva(colocados(&celdas, 1920, 1080), 1920, 1080);
+    let desde = [sim.nodos[0].x, sim.nodos[0].y];
+    let hasta = [sim.nodos[64].x, sim.nodos[64].y];
+    for f in 0..16 {
+        sim.paso(Some(0), Some(tramo(desde, hasta, f as f32 / 15.0)), false);
+    }
+    for _ in 0..8 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 1776893619505064817, "golden 128");
+}

@@ -42,3 +42,9 @@
   (llevar clavado, soltar, liberar). Sin rayon, con el mismo resultado bit a bit; el hilo y la disposición guardada se
   quedan en la aplicación. `FisicaGrafo` la da a C++, y el visor la enseña en la escena `pestanas` (tecla `3`), con las
   40 pestañas de la demostración de CORTEX.
+- La unión de los racimos de la colmena, más barata sin cambiar un bit (`UnionRacimos`): rechazo por envolvente antes
+  de comprobar celda a celda, descarte de sitios de encaje sin filtrar y las ranuras de cada pareja de piezas guardadas
+  entre fotogramas (hasta 16 MiB). Con 128 racimos y uno arrastrado, de 241 a 26 ms por fotograma de media (p50 de 256
+  a 8 ms); con 6, de 133 a 59 µs. Lo vigila un golden bit a bit de la colmena (`golden.rs`: posiciones, piezas y los
+  cbuffers del líquido, la cámara y los racimos) y `examples/banco_colmena.rs` lo mide. Las imágenes del visor,
+  idénticas byte a byte.

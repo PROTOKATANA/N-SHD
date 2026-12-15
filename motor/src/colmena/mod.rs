@@ -8,6 +8,9 @@
 //!
 //! La escena la pone quien integra: un grafo, o cualquier lista de nodos y enlaces.
 
+#[cfg(test)]
+mod golden;
+
 pub mod camara;
 pub mod choque;
 pub mod liquido;
