@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::camara::vista;
+use super::camara::{Bordes, HOLGURA_HUECO, fuera_del_hueco, hueco, vista};
 use super::choque::{RechazoPar, fuera_de_envolvente};
 use super::puente::{Escena, Nodo};
 use super::racimo::{ANCHO, CELDA, centros};
@@ -52,7 +52,7 @@ struct Union {
 /// cambia de bits en cada fotograma— daría el mismo resultado: no mover nada.
 #[derive(Clone, Debug, PartialEq)]
 struct EntradaQuieta {
-    escena: [u32; 9],
+    escena: [u32; 13],
     arrastrado: u32,
     pieza: bool,
     nodos: Vec<[u32; 5]>,
@@ -62,6 +62,10 @@ impl EntradaQuieta {
     fn de(escena: &Escena, nodos: &[Nodo], arrastrado: u32, pieza: bool) -> EntradaQuieta {
         EntradaQuieta {
             escena: [
+                escena.hueco[0].to_bits(),
+                escena.hueco[1].to_bits(),
+                escena.hueco[2].to_bits(),
+                escena.hueco[3].to_bits(),
                 escena.centro_x.to_bits(),
                 escena.centro_y.to_bits(),
                 escena.escala.to_bits(),
@@ -381,7 +385,7 @@ fn pares(primero: &[[f32; 2]], segundo: &[[f32; 2]]) -> Vec<[f32; 2]> {
 }
 
 /// Lleva la pieza del racimo `k` entera dentro de la vista `v` (mundo), con todas las celdas de sus
-/// racimos; si no cabe, centrada. Quien integra solo frena al racimo que lleva el cursor, y el resto
+/// racimos, y fuera del hueco `h`; si no cabe, centrada. Quien integra solo frena al racimo que lleva el cursor, y el resto
 /// de su pieza salía de la vista: su gota, con el centro fuera, se aplastaba contra el borde y
 /// costaba el doble en la GPU (0,87 ms frente a 0,43), y la pieza empujaba a otras contra el borde
 /// hasta solaparlas. Devuelve si la movió.
@@ -391,6 +395,7 @@ fn dentro_de_la_vista(
     pieza: &[usize],
     k: usize,
     v: [f32; 4],
+    h: Option<[f32; 4]>,
     factor: f32,
 ) -> bool {
     let medio = CELDA.alto * 0.5 * factor;
@@ -421,7 +426,20 @@ fn dentro_de_la_vista(
             0.0
         }
     };
-    let (mx, my) = (mover(x0, x1, v[0], v[2]), mover(y0, y1, v[1], v[3]));
+    let (mut mx, mut my) = (mover(x0, x1, v[0], v[2]), mover(y0, y1, v[1], v[3]));
+    // fuera del hueco, celda a celda: una pieza en L alrededor de su esquina no entra en él
+    if let Some(h) = h {
+        let cajas: Vec<[f32; 4]> = nodos
+            .iter()
+            .enumerate()
+            .filter(|(m, _)| pieza[*m] == pieza[k])
+            .filter_map(|(m, p)| celdas[m].as_ref().map(|cm| (p, cm)))
+            .flat_map(|(p, cm)| cm.iter().map(move |c| (p.x + c[0] + mx, p.y + c[1] + my)))
+            .map(|(x, y)| [x - medio, y - medio, x + medio, y + medio])
+            .collect();
+        let m = fuera_del_hueco(&cajas, v, h, |_| false);
+        (mx, my) = (mx + m[0], my + m[1]);
+    }
     if mx == 0.0 && my == 0.0 {
         return false;
     }
@@ -646,9 +664,9 @@ impl UnionRacimos {
         }
         // la pieza del arrastrado, entera dentro de la vista
         if let (Some(k), Some(v)) = (arrastrado, vista(escena)) {
-            movido |= dentro_de_la_vista(nodos, &celdas, &piezas(n, &self.uniones), k, v, factor);
+            movido |= dentro_de_la_vista(nodos, &celdas, &piezas(n, &self.uniones), k, v, hueco(escena), factor);
         }
-        movido |= self.atraer(nodos, &celdas, arrastrado, paso, vista(escena), dt);
+        movido |= self.atraer(nodos, &celdas, arrastrado, paso, Bordes::de(escena), dt);
         // a lo que está encajado el arrastrado, tras moverse todo
         self.provisionales = match ahora {
             Some((k, false)) => self.encajes_de(nodos, &celdas, k, paso),
@@ -768,9 +786,10 @@ impl UnionRacimos {
         celdas: &[Option<Vec<[f32; 2]>>],
         arrastrado: Option<usize>,
         paso: f32,
-        v: Option<[f32; 4]>,
+        bordes: Bordes,
         dt: f32,
     ) -> bool {
+        let (v, h) = (bordes.vista, bordes.hueco);
         let n = nodos.len();
         let pieza = piezas(n, &self.uniones);
         // cada pieza con celdas, por su primer racimo: sus racimos y sus celdas, desde ese primero
@@ -789,14 +808,22 @@ impl UnionRacimos {
                 .collect();
             cuerpos.push((r, miembros, todas));
         }
-        // si las celdas `cs`, puestas desde `en`, caben enteras en la vista : un encaje que deja una
-        // pieza fuera no vale (el choque la volvería a meter, contra la atracción)
+        // si las celdas `cs`, puestas desde `en`, caben enteras en la vista y fuera del hueco : un
+        // encaje que deja una pieza fuera no vale (el choque la volvería a meter, contra la atracción)
         let medio = CELDA.alto * 0.5 * paso / (CELDA.alto * ANCHO + CELDA.separacion);
         let en_la_vista = |cs: &[[f32; 2]], en: [f32; 2]| {
             v.is_none_or(|v| {
                 cs.iter().all(|c| {
                     let (x, y) = (en[0] + c[0], en[1] + c[1]);
                     x - medio >= v[0] && x + medio <= v[2] && y - medio >= v[1] && y + medio <= v[3]
+                })
+            }) && h.is_none_or(|h| {
+                cs.iter().all(|c| {
+                    let (x, y) = (en[0] + c[0], en[1] + c[1]);
+                    x + medio <= h[0] + HOLGURA_HUECO
+                        || x - medio >= h[2] - HOLGURA_HUECO
+                        || y + medio <= h[1] + HOLGURA_HUECO
+                        || y - medio >= h[3] - HOLGURA_HUECO
                 })
             })
         };
@@ -1346,6 +1373,50 @@ mod tests {
                 recorrido / paso()
             );
             assert!(sin_solape, "{semilla}: solapados");
+        }
+    }
+
+    /// Arrastrado hacia una muesca de la vista (su hueco, arriba a la derecha), ninguna celda entra en
+    /// ella: se queda contra su borde, como contra los de la vista.
+    #[test]
+    fn arrastrado_contra_la_muesca_no_entra() {
+        use super::super::camara::vista;
+        use super::super::choque::ChoqueRacimos;
+        use super::super::racimo::radio_racimo;
+        let mut e = Escena {
+            escala: 1.5,
+            factor_radio: 1.0,
+            cuenta_nodos: 1,
+            ancho: 1920,
+            alto: 1080,
+            ..Escena::default()
+        };
+        let v = vista(&e).expect("hay vista");
+        e.hueco = [v[2] - 300.0, v[1], v[2], v[1] + 200.0];
+        let h = e.hueco;
+        let m = CELDA.alto * 0.5;
+        let entra = |p: &Nodo| {
+            centros(p.celdas, CELDA.alto, CELDA.separacion).iter().any(|c| {
+                let (x, y) = (p.x + c[0], p.y + c[1]);
+                x + m > h[0] + 1e-2 && x - m < h[2] - 1e-2 && y + m > h[1] + 1e-2 && y - m < h[3] - 1e-2
+            })
+        };
+        // desde abajo a la izquierda, en diagonal hacia la esquina de la muesca y más allá
+        let mut nodos = vec![Nodo {
+            radio: radio_racimo(5),
+            ..nodo(0.0, 0.0, 5)
+        }];
+        let mut u = UnionRacimos::default();
+        let mut choque = ChoqueRacimos::default();
+        let mut raton = [0.0_f32, 0.0];
+        for f in 0..400 {
+            raton = [raton[0] + 2.0, raton[1] - 1.2];
+            let (ax, ay) = (v[2] - nodos[0].radio * 0.7, v[3] - nodos[0].radio * 0.7);
+            nodos[0].x = raton[0].clamp(-ax, ax);
+            nodos[0].y = raton[1].clamp(-ay, ay);
+            u.unir(&e, &mut nodos, 1, false, 1.0 / 60.0);
+            choque.separar(&e, &mut nodos, 1, &u.piezas(1), 1.0 / 60.0);
+            assert!(!entra(&nodos[0]), "{f}: en la muesca {:?}", nodos[0]);
         }
     }
 

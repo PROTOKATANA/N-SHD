@@ -6,6 +6,7 @@
 mod red;
 mod rejilla;
 
+use super::camara::{hueco, vista};
 use super::color_rgba;
 use super::puente::{CamaraGpu, Escena, LiquidoGpu, Nodo};
 use super::racimo::MAX_RACIMOS;
@@ -129,9 +130,22 @@ pub fn rellenar_liquido(
     }
     // los tubos: la red de canales entre las piezas (`red`)
     let mut na = 0;
-    for (a, b) in red::tender(n, aristas, factor, liquido) {
+    let con_hueco = hueco(escena).is_some();
+    for (a, b) in red::tender(n, aristas, factor, hueco(escena), vista(escena), liquido) {
         if na >= MAX_ARISTAS {
             break;
+        }
+        // un punto de paso (rodeando el hueco) puede quedar fuera de la caja de los nodos: dentro,
+        // con su tubo
+        for k in [a, b] {
+            let p = liquido.nodos[k as usize];
+            if con_hueco && red::es_paso(p[3]) {
+                let margen = FORMA.enlace * factor + 2.0 / escena.escala;
+                caja[0] = menor(caja[0], p[0] - margen);
+                caja[1] = menor(caja[1], p[1] - margen);
+                caja[2] = mayor(caja[2], p[0] + margen);
+                caja[3] = mayor(caja[3], p[1] + margen);
+            }
         }
         liquido.aristas[na / 2][(na % 2) * 2] = a;
         liquido.aristas[na / 2][(na % 2) * 2 + 1] = b;
@@ -982,5 +996,89 @@ mod tests {
             true
         ));
         assert_eq!(l.rejilla[3] as u32, REJILLA_MAX_LADO, "32 a lo ancho");
+    }
+
+    /// Una vista de 400 × 300 a escala 1 con una muesca arriba a la derecha (`hueco`), y dos racimos
+    /// unidos: uno arriba a la izquierda de la muesca, otro debajo de ella.
+    fn con_muesca(hueco: [f32; 4]) -> (Box<LiquidoGpu>, Vec<(u32, u32)>, [f32; 4]) {
+        let e = Escena {
+            escala: 1.0,
+            factor_radio: 1.0,
+            cuenta_nodos: 2,
+            ancho: 400,
+            alto: 300,
+            hueco,
+            ..Escena::default()
+        };
+        let r = radio_racimo(3);
+        let nodos = [
+            racimo_en(nodo(-20.0, -110.0, r, 0xff00_00ff)),
+            racimo_en(nodo(150.0, 80.0, r, 0x0000_ffff)),
+        ];
+        let mut l = LiquidoGpu::vacio();
+        let mut caja = [0.0; 4];
+        assert!(rellenar_liquido(&e, &nodos, &[0, 1], &[0, 1], &mut l, &mut caja, true));
+        let tubos = (0..l.cuenta[2] as usize)
+            .map(|k| (l.aristas[k / 2][(k % 2) * 2], l.aristas[k / 2][(k % 2) * 2 + 1]))
+            .collect();
+        (l, tubos, caja)
+    }
+
+    /// Un canal que cruzaría la muesca la rodea por su esquina, a un tubo y su separación de ella:
+    /// ningún tramo pasa por la muesca así ensanchada (Katana, 2026-12-16).
+    #[test]
+    fn un_canal_que_cruzaria_la_muesca_la_rodea() {
+        let hueco = [50.0, -150.0, 200.0, 0.0];
+        let (l, tubos, caja) = con_muesca(hueco);
+        assert_eq!(tubos.len(), 2, "por un punto de paso: {tubos:?}");
+        let paso = tubos[0].1;
+        assert_eq!(tubos[1].0, paso);
+        let p = l.nodos[paso as usize];
+        assert!(red::es_paso(p[3]), "{p:?}");
+        let margen = radio_tubo() + HOLGURA_BURBUJA;
+        assert!(
+            cerca(p[0], hueco[0] - margen) && cerca(p[1], hueco[3] + margen),
+            "en la esquina: {p:?}"
+        );
+        assert_eq!(l.colores[paso as usize][3], 0.0, "una junta: su disco");
+        let vedado = [
+            hueco[0] - margen,
+            hueco[1] - margen,
+            hueco[2] + margen,
+            hueco[3] + margen,
+        ];
+        for &(a, b) in &tubos {
+            let (pa, pb) = (l.nodos[a as usize], l.nodos[b as usize]);
+            assert!(
+                !red::cruza([pa[0], pa[1]], [pb[0], pb[1]], vedado),
+                "{a}→{b} por la muesca"
+            );
+        }
+        assert!(
+            caja[0] <= p[0] && caja[2] >= p[0] && caja[1] <= p[1] && caja[3] >= p[1],
+            "en la caja"
+        );
+    }
+
+    /// Cuando la muesca no estorba (no está, o el canal no la cruza), los canales son los de siempre:
+    /// el líquido, idéntico byte a byte al de sin muesca.
+    #[test]
+    fn sin_estorbar_la_muesca_los_canales_son_los_de_siempre() {
+        let (sin, _, caja_sin) = con_muesca([0.0; 4]);
+        let (lejos, tubos, caja_lejos) = con_muesca([150.0, -150.0, 200.0, -100.0]);
+        assert_eq!(tubos.len(), 1, "recto");
+        assert_eq!(caja_sin.map(f32::to_bits), caja_lejos.map(f32::to_bits));
+        let bits = |l: &LiquidoGpu| {
+            let f = |a: &[[f32; 4]]| a.iter().flatten().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            (
+                f(&l.nodos),
+                f(&l.colores),
+                f(&[l.forma, l.cuenta, l.rejilla, l.anillo]),
+                l.aristas.to_vec(),
+                l.celdas.to_vec(),
+                l.indices.to_vec(),
+            )
+        };
+        assert!(bits(&sin) == bits(&lejos), "el mismo líquido");
     }
 }

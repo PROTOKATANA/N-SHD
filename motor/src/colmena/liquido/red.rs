@@ -7,6 +7,11 @@
 //! de ella, sean cuantas sean y en cualquier orden. Lo que se dibuja es la unión de los caminos,
 //! cada tramo una vez: dos enlaces que van por el mismo sitio comparten el canal.
 //!
+//! El hueco de la escena (la muesca de una ventana) no lo cruza ningún tramo, a un tubo y su
+//! separación de él. Si un enlace no tiene camino entre las piezas sin cruzarlo, lo rodea por sus
+//! esquinas (puntos de paso, un disco del grosor del tubo): el canal se dobla. Cuando el hueco no
+//! estorba, los canales son los de siempre (Katana, 2026-12-16).
+//!
 //! Con el shader, que une los tubos sin fundirlos (`nucleo/colmena/pasada_liquido`), es lo que
 //! evita los canales fundidos a medias, con agujeros, o más anchos. Sustituye a las reglas sueltas
 //! de antes (un puente por pareja, ancla común, absorción, canal único), que cubrían cada una un
@@ -172,11 +177,20 @@ pub(super) struct Piezas {
     alcance: f32,
     /// Lo que se sabe de cada tramo: 0, sin mirar; 1, vale; 2, roza una burbuja.
     libres: Vec<u8>,
+    /// Lo mismo con el hueco: 0, sin mirar; 1, no lo cruza; 2, lo cruza.
+    cruzan: Vec<u8>,
+    /// Por donde no pasa el eje de ningún tramo: el hueco de la escena, ensanchado lo que mide el
+    /// tubo y su separación ([`HOLGURA_BURBUJA`]). Sin hueco, nada.
+    vedado: Option<[f32; 4]>,
+    /// Los puntos de paso: las esquinas de lo vedado que caen en la vista. Van detrás de las piezas
+    /// (la pieza `cuantas() + k` es el punto `k`), y un camino solo pasa por ellos si sin ellos no
+    /// hay ninguno ([`Piezas::camino`]).
+    pasos: Vec<[f32; 2]>,
 }
 
 impl Piezas {
     /// Las de los nodos `n` (con su pieza en `pieza`), en el orden en que aparece su primer racimo.
-    pub fn de(n: &[Nodo], pieza: &[u32], factor: f32) -> Self {
+    pub fn de(n: &[Nodo], pieza: &[u32], factor: f32, hueco: Option<[f32; 4]>, vista: Option<[f32; 4]>) -> Self {
         let mut formas = Vec::new();
         let mut piezas: Vec<Pieza> = Vec::new();
         for (i, p) in n.iter().enumerate() {
@@ -195,23 +209,59 @@ impl Piezas {
                 }),
             }
         }
+        let alcance = FORMA.cuello * FORMA.enlace * factor;
+        let margen = alcance + HOLGURA_BURBUJA * factor;
+        let vedado = hueco.map(|h| [h[0] - margen, h[1] - margen, h[2] + margen, h[3] + margen]);
+        let en_vedado = |c: [f32; 2]| vedado.is_some_and(|z| c[0] > z[0] && c[0] < z[2] && c[1] > z[1] && c[1] < z[3]);
         for q in &mut piezas {
             let peso = |i: usize| n[i].celdas.max(1) as f32;
             let total: f32 = q.racimos.iter().map(|&i| peso(i)).sum();
             q.centro = q.racimos.iter().fold([0.0, 0.0], |m, &i| {
                 [m[0] + n[i].x * peso(i) / total, m[1] + n[i].y * peso(i) / total]
             });
+            // una pieza en L alrededor de la esquina del hueco puede tener el centro dentro: sus canales
+            // saldrían de él. Entonces, del de su racimo más cerca
+            if en_vedado(q.centro) {
+                let c = q.centro;
+                q.centro = q
+                    .racimos
+                    .iter()
+                    .map(|&i| [n[i].x, n[i].y])
+                    .min_by(|a, b| distancia(*a, c).total_cmp(&distancia(*b, c)))
+                    .unwrap_or(c);
+            }
             q.cubre = q
                 .burbujas
                 .iter()
                 .fold(0.0, |m, b| mayor(m, distancia(q.centro, b.centro) + b.cubre));
         }
-        let cuantas = piezas.len();
+        let pasos: Vec<[f32; 2]> = vedado.map_or(Vec::new(), |z| {
+            [[z[0], z[1]], [z[2], z[1]], [z[2], z[3]], [z[0], z[3]]]
+                .into_iter()
+                .filter(|e| vista.is_none_or(|v| e[0] > v[0] && e[0] < v[2] && e[1] > v[1] && e[1] < v[3]))
+                .collect()
+        });
+        let todos = piezas.len() + pasos.len();
         Piezas {
             piezas,
-            alcance: FORMA.cuello * FORMA.enlace * factor,
-            libres: vec![0; cuantas * cuantas],
+            alcance,
+            libres: vec![0; todos * todos],
+            cruzan: vec![0; todos * todos],
+            vedado,
+            pasos,
         }
+    }
+
+    /// Las piezas y los puntos de paso.
+    fn todos(&self) -> usize {
+        self.piezas.len() + self.pasos.len()
+    }
+
+    /// El centro de la pieza `p`, o el punto de paso si `p` va detrás de las piezas.
+    fn centro(&self, p: usize) -> [f32; 2] {
+        self.piezas
+            .get(p)
+            .map_or_else(|| self.pasos[p - self.piezas.len()], |q| q.centro)
     }
 
     pub fn cuantas(&self) -> usize {
@@ -229,19 +279,57 @@ impl Piezas {
     /// burbuja; contado entero, un racimo pegado a otra pieza sin unirse a ella tenía su centro a
     /// menos de un tubo de la burbuja de la otra, ningún tramo suyo valía, y sus canales daban la
     /// vuelta por medio de la colmena (Katana, 2026-12-15).
-    pub fn libre(&mut self, p: usize, q: usize) -> bool {
-        let k = p.min(q) * self.piezas.len() + p.max(q);
+    /// Con `con_hueco`, además, si no cruza lo vedado alrededor del hueco.
+    pub fn libre(&mut self, p: usize, q: usize, con_hueco: bool) -> bool {
+        !(self.roza(p, q) || (con_hueco && self.cruza_vedado(p, q)))
+    }
+
+    /// Lo que cuenta de un tramo: entre dos piezas, lo que se ve de él (`fuera`); de un punto de paso,
+    /// el tramo entero (no tiene burbuja).
+    fn tramo(&self, p: usize, q: usize) -> ([f32; 2], [f32; 2]) {
+        let cuantas = self.piezas.len();
+        if p < cuantas && q < cuantas {
+            self.fuera(p, q)
+        } else {
+            (self.centro(p), self.centro(q))
+        }
+    }
+
+    /// Si el tramo de `p` a `q` roza una burbuja ajena. Una cuya burbuja llega a un punto de paso del
+    /// tramo no cuenta: está pegada a la esquina del hueco, y con ella ningún rodeo valdría.
+    fn roza(&mut self, p: usize, q: usize) -> bool {
+        let k = p.min(q) * self.todos() + p.max(q);
         if self.libres[k] == 0 {
-            let (a, b) = self.fuera(p, q);
+            let (a, b) = self.tramo(p, q);
+            let cuantas = self.piezas.len();
+            let pasos: Vec<[f32; 2]> = [p, q]
+                .into_iter()
+                .filter(|&x| x >= cuantas)
+                .map(|x| self.centro(x))
+                .collect();
             let roza = self.piezas.iter().enumerate().any(|(r, pr)| {
                 r != p
                     && r != q
                     && al_segmento(pr.centro, a, b).0 - pr.cubre <= self.alcance
                     && pr.burbujas.iter().any(|bu| bu.a_segmento(a, b) <= self.alcance)
+                    && !pasos
+                        .iter()
+                        .any(|w| pr.burbujas.iter().any(|bu| bu.a_punto(*w) <= self.alcance))
             });
             self.libres[k] = if roza { 2 } else { 1 };
         }
-        self.libres[k] == 1
+        self.libres[k] == 2
+    }
+
+    /// Si el tramo de `p` a `q` cruza lo vedado alrededor del hueco. Sin hueco, no.
+    fn cruza_vedado(&mut self, p: usize, q: usize) -> bool {
+        let Some(z) = self.vedado else { return false };
+        let k = p.min(q) * self.todos() + p.max(q);
+        if self.cruzan[k] == 0 {
+            let (a, b) = self.tramo(p, q);
+            self.cruzan[k] = if cruza(a, b, z) { 2 } else { 1 };
+        }
+        self.cruzan[k] == 2
     }
 
     /// Lo que se ve del tramo recto del centro de `p` al de `q`: de donde sale de la burbuja de `p` a
@@ -269,26 +357,23 @@ impl Piezas {
     /// falta: sale el más corto. Cada tramo se mira (`libre`) solo cuando le toca salir de la cola, y
     /// no al ponerlo en ella: casi todos los caminos son rectos o casi, y así se miran unos pocos
     /// tramos y no todos. Los empates, al de menor índice: el mismo camino en cada fotograma.
-    pub fn camino(&mut self, origen: usize, destino: usize) -> Option<Vec<usize>> {
+    /// Con `con_hueco`, sin cruzar lo vedado alrededor del hueco; con `con_pasos`, también por los
+    /// puntos de paso.
+    pub fn camino(&mut self, origen: usize, destino: usize, con_hueco: bool, con_pasos: bool) -> Option<Vec<usize>> {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
         const NINGUNA: usize = usize::MAX;
-        let n = self.piezas.len();
-        let fin = self.piezas[destino].centro;
+        let n = if con_pasos { self.todos() } else { self.piezas.len() };
+        let fin = self.centro(destino);
         let falta = |c: [f32; 2]| distancia(c, fin);
         let mut antes = vec![NINGUNA; n];
         let mut hecha = vec![false; n];
         // (lo que mide el camino con lo que falta, lo andado, la pieza, de dónde viene); las
         // distancias, positivas, se ordenan igual que sus bits
         let mut cola = BinaryHeap::new();
-        cola.push(Reverse((
-            falta(self.piezas[origen].centro).to_bits(),
-            0_u32,
-            origen,
-            NINGUNA,
-        )));
+        cola.push(Reverse((falta(self.centro(origen)).to_bits(), 0_u32, origen, NINGUNA)));
         while let Some(Reverse((_, andado, q, de))) = cola.pop() {
-            if hecha[q] || (de != NINGUNA && !self.libre(de, q)) {
+            if hecha[q] || (de != NINGUNA && !self.libre(de, q, con_hueco)) {
                 continue;
             }
             hecha[q] = true;
@@ -304,11 +389,12 @@ impl Piezas {
                 return Some(camino);
             }
             let andado = f32::from_bits(andado);
-            let cq = self.piezas[q].centro;
-            for (r, pr) in self.piezas.iter().enumerate() {
-                if !hecha[r] {
-                    let g = andado + distancia(cq, pr.centro);
-                    cola.push(Reverse(((g + falta(pr.centro)).to_bits(), g.to_bits(), r, q)));
+            let cq = self.centro(q);
+            for (r, &hecho) in hecha.iter().enumerate() {
+                if !hecho {
+                    let cr = self.centro(r);
+                    let g = andado + distancia(cq, cr);
+                    cola.push(Reverse(((g + falta(cr)).to_bits(), g.to_bits(), r, q)));
                 }
             }
         }
@@ -316,20 +402,85 @@ impl Piezas {
     }
 }
 
-/// Los tramos de la red: parejas de piezas (por su índice en `Piezas`), cada una una vez, en el orden
-/// en que las usa el primer enlace que pasa por ellas. `enlaces`, parejas de piezas distintas. Un
-/// enlace sin camino libre (piezas amontonadas) va recto.
-pub(super) fn tramos(piezas: &mut Piezas, enlaces: &[[usize; 2]]) -> Vec<[usize; 2]> {
-    let mut tramos: Vec<[usize; 2]> = Vec::new();
+/// Los tramos de la red: parejas de piezas (por su índice en `Piezas`, o un punto de paso detrás de
+/// ellas), cada una una vez, en el orden en que las usa el primer enlace que pasa por ellas.
+/// `enlaces`, parejas de piezas distintas. Cada enlace va por su camino de siempre (el más corto de
+/// tramos libres; sin ninguno, piezas amontonadas, recto) si no cruza el hueco: sin hueco que estorbe,
+/// los canales son los de siempre. Si lo cruza, por las piezas sin cruzarlo, o si no, por los puntos
+/// de paso, rodeándolo. Con cada tramo, el enlace que lo usó primero (para el
+/// color de sus puntos de paso).
+pub(super) fn tramos(piezas: &mut Piezas, enlaces: &[[usize; 2]]) -> Vec<([usize; 2], [usize; 2])> {
+    let mut tramos: Vec<([usize; 2], [usize; 2])> = Vec::new();
     for &[a, b] in enlaces {
-        let camino = piezas.camino(a, b).unwrap_or_else(|| vec![a, b]);
+        // el de siempre, sin mirar el hueco; si no lo cruza, ese: una muesca que no estorba no cambia
+        // nada. Si lo cruza, entre las piezas sin cruzarlo, o si no, por los puntos de paso
+        let siempre = piezas.camino(a, b, false, false).unwrap_or_else(|| vec![a, b]);
+        let camino = if !siempre.windows(2).any(|w| piezas.cruza_vedado(w[0], w[1])) {
+            siempre
+        } else {
+            piezas
+                .camino(a, b, true, false)
+                .or_else(|| {
+                    (!piezas.pasos.is_empty())
+                        .then(|| piezas.camino(a, b, true, true))
+                        .flatten()
+                })
+                .unwrap_or(siempre)
+        };
         for w in camino.windows(2) {
-            if !tramos.contains(&[w[0], w[1]]) && !tramos.contains(&[w[1], w[0]]) {
-                tramos.push([w[0], w[1]]);
+            if !tramos.iter().any(|(t, _)| *t == [w[0], w[1]] || *t == [w[1], w[0]]) {
+                tramos.push(([w[0], w[1]], [a, b]));
             }
         }
     }
     tramos
+}
+
+/// Si el segmento de `a` a `b` entra en la caja `z` (x0, y0, x1, y1): por dentro, no por su borde ni
+/// sus esquinas, salvo redondeos (Liang-Barsky).
+pub(super) fn cruza(a: [f32; 2], b: [f32; 2], z: [f32; 4]) -> bool {
+    // el borde: 1e-3, o lo que miden unos redondeos de f32 donde está, si es más (lejos del origen)
+    let lejos = [a[0], a[1], b[0], b[1], z[0], z[1], z[2], z[3]]
+        .iter()
+        .fold(0.0_f32, |m, x| mayor(m, x.abs()));
+    let borde = mayor(1e-3, lejos * 1e-6);
+    let z = [z[0] + borde, z[1] + borde, z[2] - borde, z[3] - borde];
+    if z[2] <= z[0] || z[3] <= z[1] {
+        return false;
+    }
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let (mut t0, mut t1) = (0.0_f32, 1.0_f32);
+    for (p, q) in [
+        (-d[0], a[0] - z[0]),
+        (d[0], z[2] - a[0]),
+        (-d[1], a[1] - z[1]),
+        (d[1], z[3] - a[1]),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                t0 = mayor(t0, r);
+            } else {
+                t1 = menor(t1, r);
+            }
+            if t0 > t1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Los puntos de paso son piezas de un punto, con números a partir de este (ver [`PIEZA_JUNTA`]).
+const PIEZA_PASO: u32 = 15_000_000;
+
+/// Si el número de pieza `w` (el de `nodos.w`) es el de un punto de paso.
+pub(super) fn es_paso(w: f32) -> bool {
+    w >= PIEZA_PASO as f32 && w < PIEZA_JUNTA as f32
 }
 
 /// Rellena los tubos del líquido: la red de los `aristas` de los nodos `n` (sus piezas, en
@@ -338,10 +489,17 @@ pub(super) fn tramos(piezas: &mut Piezas, enlaces: &[[usize; 2]]) -> Vec<[usize;
 /// celdas) y la gota mayor (la del cuello). El ancla no es una gota: el líquido no la pinta, solo
 /// funde su cuello con la burbuja de su pieza (`colores.a < 0`). Sin sitio, el primero de sus
 /// racimos. Devuelve los tubos, de índice a índice de `l.nodos`.
-pub(super) fn tender(n: &[Nodo], aristas: &[u32], factor: f32, l: &mut LiquidoGpu) -> Vec<(u32, u32)> {
+pub(super) fn tender(
+    n: &[Nodo],
+    aristas: &[u32],
+    factor: f32,
+    hueco: Option<[f32; 4]>,
+    vista: Option<[f32; 4]>,
+    l: &mut LiquidoGpu,
+) -> Vec<(u32, u32)> {
     let nn = n.len();
     let pieza: Vec<u32> = (0..nn).map(|i| l.nodos[i][3] as u32).collect();
-    let mut piezas = Piezas::de(n, &pieza, factor);
+    let mut piezas = Piezas::de(n, &pieza, factor, hueco, vista);
     let mut enlaces: Vec<[usize; 2]> = Vec::new();
     for par in aristas.chunks_exact(2) {
         let (a, b) = (par[0] as usize, par[1] as usize);
@@ -357,10 +515,35 @@ pub(super) fn tender(n: &[Nodo], aristas: &[u32], factor: f32, l: &mut LiquidoGp
     }
     let tramos = tramos(&mut piezas, &enlaces);
     // el punto de cada pieza en la red: su racimo o su ancla, la primera vez que hace falta
-    let mut punto: Vec<Option<u32>> = vec![None; piezas.cuantas()];
+    let mut punto: Vec<Option<u32>> = vec![None; piezas.todos()];
     let mut anclas = nn;
-    let mut punto_de = |p: usize, l: &mut LiquidoGpu| -> u32 {
+    let mut punto_de = |p: usize, enlace: [usize; 2], l: &mut LiquidoGpu| -> u32 {
         if let Some(k) = punto[p] {
+            return k;
+        }
+        // un punto de paso: un disco del radio del tubo (sin gota, como una junta), para que el canal
+        // doble sin engordar, con el color medio de los extremos del enlace que lo usó primero. Sin
+        // sitio, el extremo de ese enlace más cerca
+        if p >= piezas.cuantas() {
+            let paso = piezas.centro(p);
+            let [ra, rb] = enlace.map(|e| piezas.piezas[e].racimos[0]);
+            let k = if anclas < MAX_NODOS {
+                let (ca, cb) = (l.colores[ra], l.colores[rb]);
+                l.nodos[anclas] = [
+                    paso[0],
+                    paso[1],
+                    FORMA.cuello * FORMA.enlace * factor / FORMA.gota,
+                    (PIEZA_PASO + (p - piezas.cuantas()) as u32) as f32,
+                ];
+                l.colores[anclas] = [(ca[0] + cb[0]) * 0.5, (ca[1] + cb[1]) * 0.5, (ca[2] + cb[2]) * 0.5, 0.0];
+                anclas += 1;
+                (anclas - 1) as u32
+            } else if distancia(paso, piezas.centro(enlace[0])) <= distancia(paso, piezas.centro(enlace[1])) {
+                ra as u32
+            } else {
+                rb as u32
+            };
+            punto[p] = Some(k);
             return k;
         }
         let q = &piezas.piezas[p];
@@ -385,9 +568,12 @@ pub(super) fn tender(n: &[Nodo], aristas: &[u32], factor: f32, l: &mut LiquidoGp
         punto[p] = Some(k);
         k
     };
+    // un punto de paso sin sitio es el extremo de su enlace más cerca: ese tubo, de un punto a sí
+    // mismo, sobra
     let tubos: Vec<(u32, u32)> = tramos
         .into_iter()
-        .map(|[a, b]| (punto_de(a, l), punto_de(b, l)))
+        .map(|([a, b], enlace)| (punto_de(a, enlace, l), punto_de(b, enlace, l)))
+        .filter(|(a, b)| a != b)
         .collect();
     cruzar(tubos, anclas, factor, l)
 }

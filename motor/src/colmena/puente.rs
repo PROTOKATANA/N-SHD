@@ -42,6 +42,12 @@ mod ffi {
         /// Tamaño de la vista en píxeles, para sus bordes; 0, sin bordes.
         ancho: u32,
         alto: u32,
+        /// Un hueco de la vista, en mundo (x0, y0, x1, y1): una parte de ella que no se ve (la muesca
+        /// de una ventana). Ninguna burbuja de racimo ni canal entra en él (los nodos sin celdas no
+        /// chocan, tampoco con él). Solo con vista (`ancho` y `alto`), y en una esquina de ella (tocando
+        /// dos bordes): un hueco en medio puede dejar dentro una pieza que lo rodea. Vacío (x1 <= x0 o
+        /// y1 <= y0), sin hueco: desde C++, la escena se inicializa (`Escena{}`) para que no quede basura.
+        hueco: [f32; 4],
     }
 
     /// El cbuffer «Camara» que comparten las pasadas.

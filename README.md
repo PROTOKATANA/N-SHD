@@ -34,7 +34,9 @@ colmena de pestañas de xozen (CORTEX).
 
 La física es de `motor` (`shd::colmena`, también desde C++): `UnionRacimos` atrae los racimos y los encaja como
 piezas, y `ChoqueRacimos` impide que se superpongan. La escena la pone quien integra: cualquier lista de nodos y
-enlaces.
+enlaces. Si a la vista le falta un trozo en una esquina (la muesca de una ventana), `Escena::hueco` lo dice en
+mundo: las burbujas y los canales no entran en él. Lo que queda dentro sale, y un canal que lo cruzaría lo rodea por
+su esquina. Los límites conocidos, raros, en el CHANGELOG.
 
 ## Integrar N-SHD
 
@@ -119,7 +121,8 @@ Con volcados el visor no presenta en la ventana: presentando, el polvo deja de s
 unos 10 s, por una causa sin identificar.
 
 En la colmena, `SHD_VOLCAR=<f1,f2…>` vuelca esos fotogramas, y `SHD_GUION=choque` o `SHD_GUION=borde` lleva un
-racimo contra otro o contra el borde, sin ratón:
+racimo contra otro o contra el borde, sin ratón. `SHD_MUESCA=300x220` le quita a la vista una muesca de 300 × 220 px
+arriba a la derecha, como la de una ventana:
 
 ```bash
 AGUJERO_RELOJ=1 AGUJERO_VOLCAR=<carpeta> SHD_TAM=900x600 SHD_GUION=choque SHD_VOLCAR=60,240 \

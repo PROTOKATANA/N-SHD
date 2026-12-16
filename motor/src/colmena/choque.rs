@@ -20,10 +20,15 @@
 //! desde sus hexágonos: si no, la burbuja asomaba siempre por fuera (Katana, 2026-12-05). Arrastrando,
 //! el racimo puede ir contra el borde con la burbuja asomando; al soltarlo, retrocede hasta que su
 //! burbuja cabe ([`RETIRADA`]).
+//!
+//! El hueco de la escena (`Escena::hueco`, la muesca de una ventana) es un borde más: lo que entra en
+//! él sale poco a poco por su lado más corto, sin salir de la vista, también si el hueco crece hasta
+//! lo que tenía al lado; y el arrastrado se desliza por su borde, sin entrar con sus celdas (Katana,
+//! 2026-12-16).
 
 use std::collections::HashMap;
 
-use super::camara::vista;
+use super::camara::{Bordes, entra, fuera_del_hueco, hueco, vista};
 use super::liquido::borde_burbuja;
 use super::puente::{Escena, Nodo};
 use super::racimo::{ANCHO, CELDA, centros};
@@ -162,10 +167,28 @@ impl ChoqueRacimos {
         // la apotema de la suma de dos celdas: el paso entre dos vecinas
         let paso = (CELDA.alto * ANCHO + CELDA.separacion) * factor;
         let v = vista(escena);
+        let h = hueco(escena);
+        let bordes = Bordes { vista: v, hueco: h };
+        // las piezas que ya estaban en el hueco: salen de él poco a poco (`retirar`), no de golpe al
+        // chocar (`acotar`), que las sacaba a través de lo que tuvieran al lado
+        let en_hueco: Vec<bool> = match h {
+            None => vec![false; n],
+            Some(h) => {
+                let dentro: Vec<bool> = (0..n)
+                    .map(|k| cajas[k].is_some_and(|c| entra(en_mundo(c, nodos[k]), h)))
+                    .collect();
+                // el arrastrado no: no se retira, y al chocar no debe quedarse en el hueco
+                let suya = |k: usize| arrastrado.is_some_and(|a| pieza[a] == pieza[k]);
+                (0..n)
+                    .map(|k| !suya(k) && (0..n).any(|m| pieza[m] == pieza[k] && dentro[m]))
+                    .collect()
+            }
+        };
+        let marco = Marco { bordes, en_hueco };
         // lo que se soltó contra un borde, hacia dentro, poco a poco; antes que el choque, que no
         // deja que lo que retrocede se meta en otro
-        if let Some(v) = v {
-            retirar(nodos, &cajas, &pieza, arrastrado, v, dt);
+        if v.is_some() {
+            retirar(nodos, &racimos, &pieza, arrastrado, bordes, paso, dt);
         }
         // el arrastrado (con su pieza), de vuelta a donde quedó, y de ahí hacia donde lo pone la unión
         let destino = arrastrado.map(|k| [nodos[k].x, nodos[k].y]);
@@ -196,12 +219,13 @@ impl ChoqueRacimos {
         let largo = tramo[0].hypot(tramo[1]);
         for _ in 0..tramos {
             let (Some(k), Some(destino)) = (arrastrado, destino) else {
-                separados = repasar(nodos, &racimos, &cajas, &pieza, paso, arrastrado, v);
+                separados = repasar(nodos, &racimos, &cajas, &pieza, paso, arrastrado, &marco);
                 continue;
             };
             let antes = [nodos[k].x, nodos[k].y];
             mover_pieza(nodos, &pieza, k, tramo);
-            separados = repasar(nodos, &racimos, &cajas, &pieza, paso, arrastrado, v);
+            sin_hueco(nodos, &racimos, &pieza, k, CELDA.alto * 0.5 * factor, marco.bordes);
+            separados = repasar(nodos, &racimos, &cajas, &pieza, paso, arrastrado, &marco);
             let hecho = [nodos[k].x - antes[0], nodos[k].y - antes[1]];
             if largo <= 0.0 || hecho[0] * tramo[0] + hecho[1] * tramo[1] >= ATASCO * largo * largo {
                 continue;
@@ -222,7 +246,8 @@ impl ChoqueRacimos {
             }
             let de_lado = [-normal[1] * self.rodeo * largo, normal[0] * self.rodeo * largo];
             mover_pieza(nodos, &pieza, k, de_lado);
-            separados = repasar(nodos, &racimos, &cajas, &pieza, paso, arrastrado, v);
+            sin_hueco(nodos, &racimos, &pieza, k, CELDA.alto * 0.5 * factor, marco.bordes);
+            separados = repasar(nodos, &racimos, &cajas, &pieza, paso, arrastrado, &marco);
         }
         if arrastrado.is_none() {
             self.rodeo = 0.0;
@@ -238,12 +263,109 @@ impl ChoqueRacimos {
             let lejos = |p: [f32; 2]| (p[0] - destino[0]).hypot(p[1] - destino[1]);
             if lejos([nodos[k].x, nodos[k].y]) >= lejos(antes) - HOLGURA_CHOQUE {
                 mover_pieza(nodos, &pieza, k, [antes[0] - nodos[k].x, antes[1] - nodos[k].y]);
-                separados = repasar(nodos, &racimos, &cajas, &pieza, paso, arrastrado, v);
+                separados = repasar(nodos, &racimos, &cajas, &pieza, paso, arrastrado, &marco);
             }
         }
         self.quedaron = nodos.iter().map(|p| [p.x, p.y]).collect();
         separados
     }
+}
+
+/// Saca del hueco la pieza del arrastrado `k` por sus celdas (de `medio` de lado), como la unión: al
+/// ir hacia donde lo deja la unión, se desliza por el borde del hueco en vez de cortarle una esquina.
+fn sin_hueco(nodos: &mut [Nodo], racimos: &[Option<Racimo>], pieza: &[usize], k: usize, medio: f32, bordes: Bordes) {
+    let Some(h) = bordes.hueco else { return };
+    let mut cajas: Vec<[f32; 4]> = Vec::new();
+    for (m, r) in racimos.iter().enumerate() {
+        let Some(r) = r.as_ref().filter(|_| pieza[m] == pieza[k]) else {
+            continue;
+        };
+        for c in &r.celdas {
+            let (x, y) = (nodos[m].x + c[0], nodos[m].y + c[1]);
+            cajas.push([x - medio, y - medio, x + medio, y + medio]);
+        }
+    }
+    let v = bordes.vista.unwrap_or([f32::MIN, f32::MIN, f32::MAX, f32::MAX]);
+    let d = fuera_del_hueco(&cajas, v, h, |_| false);
+    if d != [0.0, 0.0] {
+        mover_pieza(nodos, pieza, k, d);
+    }
+}
+
+/// La caja `c` de un racimo (respecto de su centro), donde está el nodo `p`.
+fn en_mundo(c: [f32; 4], p: Nodo) -> [f32; 4] {
+    [p.x + c[0], p.y + c[1], p.x + c[2], p.y + c[3]]
+}
+
+/// Las cajas de las burbujas de la pieza `p`, en mundo.
+fn cajas_de_pieza(nodos: &[Nodo], cajas: &[Option<[f32; 4]>], pieza: &[usize], p: usize) -> Vec<[f32; 4]> {
+    (0..nodos.len())
+        .filter(|&m| pieza[m] == p)
+        .filter_map(|m| cajas[m].map(|c| en_mundo(c, nodos[m])))
+        .collect()
+}
+
+/// Las piezas a las que se superpondría la pieza `p` movida `d` (celda a celda, como el choque).
+fn solapadas(
+    nodos: &[Nodo],
+    racimos: &[Option<Racimo>],
+    pieza: &[usize],
+    p: usize,
+    d: [f32; 2],
+    paso: f32,
+) -> Vec<usize> {
+    let mut otras: Vec<usize> = Vec::new();
+    for a in (0..nodos.len()).filter(|&a| pieza[a] == p) {
+        let Some(ra) = &racimos[a] else { continue };
+        let pa = [nodos[a].x + d[0], nodos[a].y + d[1]];
+        for b in 0..nodos.len() {
+            if pieza[b] == p || otras.contains(&pieza[b]) {
+                continue;
+            }
+            let Some(rb) = &racimos[b] else { continue };
+            let pb = [nodos[b].x, nodos[b].y];
+            if (pa[0] - pb[0]).hypot(pa[1] - pb[1]) > ra.radio + rb.radio + paso {
+                continue;
+            }
+            let toca = ra.celdas.iter().any(|ca| {
+                rb.celdas
+                    .iter()
+                    .any(|cb| dentro([pa[0] + ca[0] - pb[0] - cb[0], pa[1] + ca[1] - pb[1] - cb[1]], paso))
+            });
+            if toca {
+                otras.push(pieza[b]);
+            }
+        }
+    }
+    otras
+}
+
+/// Si sacar del hueco la pieza `p` moviéndola `d` la llevaría contra otra que no puede apartarse: la
+/// otra, empujada lo mismo, saldría de la vista `v` o entraría en el hueco `h` (un racimo en un
+/// pasillo entre el hueco y el borde). Lo que puede apartarse no cuenta: el choque lo empuja.
+fn sin_salida(
+    nodos: &[Nodo],
+    racimos: &[Option<Racimo>],
+    pieza: &[usize],
+    p: usize,
+    d: [f32; 2],
+    paso: f32,
+    marco: ([f32; 4], [f32; 4]),
+) -> bool {
+    let (v, h) = marco;
+    let cajas: Vec<Option<[f32; 4]>> = racimos.iter().map(|r| r.as_ref().map(|r| r.caja)).collect();
+    solapadas(nodos, racimos, pieza, p, d, paso).into_iter().any(|q| {
+        cajas_de_pieza(nodos, &cajas, pieza, q).iter().any(|c| {
+            let c = [c[0] + d[0], c[1] + d[1], c[2] + d[0], c[3] + d[1]];
+            c[0] < v[0] || c[2] > v[2] || c[1] < v[1] || c[3] > v[3] || entra(c, h)
+        })
+    })
+}
+
+/// Los bordes de una llamada a `separar`, y qué piezas estaban ya en el hueco al empezarla.
+struct Marco {
+    bordes: Bordes,
+    en_hueco: Vec<bool>,
 }
 
 /// Mueve `d` la pieza del racimo `k`.
@@ -265,15 +387,15 @@ fn repasar(
     pieza: &[usize],
     paso: f32,
     arrastrado: Option<usize>,
-    v: Option<[f32; 4]>,
+    marco: &Marco,
 ) -> bool {
     let n = nodos.len();
     let mut movidos = vec![false; n];
     let mut acotados = vec![false; n];
     for _ in 0..PASADAS {
         let solapes = apartar(nodos, racimos, pieza, paso, arrastrado, &acotados, &mut movidos);
-        let fuera = match v {
-            Some(v) => acotar(nodos, cajas, pieza, &movidos, v, &mut acotados),
+        let fuera = match marco.bordes.vista {
+            Some(v) => acotar(nodos, cajas, pieza, &movidos, v, marco, &mut acotados),
             None => false,
         };
         if !solapes && !fuera {
@@ -510,17 +632,43 @@ fn hacia_dentro(c: [f32; 4], v: [f32; 4]) -> [f32; 2] {
     [eje(c[0], c[2], v[0], v[2]), eje(c[1], c[3], v[1], v[3])]
 }
 
-/// Las piezas que no se arrastran y cuya burbuja asoma por un borde de la vista `v`, hacia dentro:
+/// Lo que hay que mover (x, y) la caja `c` (mundo) para que quepa en la vista `v`, y con ella las
+/// `cajas` de sus burbujas, para que ninguna entre en el hueco `h`: la vista como en
+/// [`hacia_dentro`], y si así entran en el hueco, fuera de él ([`fuera_del_hueco`], evitando lo
+/// `ocupado`). Sin hueco, lo mismo que [`hacia_dentro`].
+fn afuera(
+    c: [f32; 4],
+    cajas: &[[f32; 4]],
+    v: [f32; 4],
+    h: Option<[f32; 4]>,
+    ocupado: impl Fn([f32; 2]) -> bool,
+) -> [f32; 2] {
+    let d = hacia_dentro(c, v);
+    let Some(h) = h else { return d };
+    let movidas: Vec<[f32; 4]> = cajas
+        .iter()
+        .map(|c| [c[0] + d[0], c[1] + d[1], c[2] + d[0], c[3] + d[1]])
+        .collect();
+    let m = fuera_del_hueco(&movidas, v, h, |m| ocupado([d[0] + m[0], d[1] + m[1]]));
+    [d[0] + m[0], d[1] + m[1]]
+}
+
+/// Las piezas que no se arrastran y cuya burbuja asoma por un borde de la vista `v` (o entra en el
+/// hueco `h`), hacia dentro:
 /// la parte de lo que les falta que toca en `dt` segundos ([`RETIRADA`]), o todo si es poco. Así lo
 /// que se suelta contra un borde retrocede hasta que su burbuja cabe. Devuelve si movió alguna.
 fn retirar(
     nodos: &mut [Nodo],
-    cajas: &[Option<[f32; 4]>],
+    racimos: &[Option<Racimo>],
     pieza: &[usize],
     arrastrado: Option<usize>,
-    v: [f32; 4],
+    bordes: Bordes,
+    paso: f32,
     dt: f32,
 ) -> bool {
+    let Some(v) = bordes.vista else { return false };
+    let h = bordes.hueco;
+    let cajas: Vec<Option<[f32; 4]>> = racimos.iter().map(|r| r.as_ref().map(|r| r.caja)).collect();
     let parte = 1.0 - (-RETIRADA * dt.max(0.0)).exp();
     let mut movido = false;
     let mut hechas: Vec<usize> = Vec::new();
@@ -540,7 +688,15 @@ fn retirar(
             }
         }
         let Some(caja) = caja else { continue };
-        let falta = hacia_dentro(caja, v);
+        // con hueco, las burbujas una a una, y sin ir contra lo que no puede apartarse si hay otro lado
+        let burbujas = if h.is_some() {
+            cajas_de_pieza(nodos, &cajas, pieza, p)
+        } else {
+            Vec::new()
+        };
+        let falta = afuera(caja, &burbujas, v, h, |d| {
+            h.is_some_and(|h| sin_salida(nodos, racimos, pieza, p, d, paso, (v, h)))
+        });
         if falta[0] == 0.0 && falta[1] == 0.0 {
             continue;
         }
@@ -567,6 +723,7 @@ fn acotar(
     pieza: &[usize],
     movidos: &[bool],
     v: [f32; 4],
+    marco: &Marco,
     acotados: &mut [bool],
 ) -> bool {
     let mut movido = false;
@@ -576,7 +733,20 @@ fn acotar(
         }
         let Some(c) = cajas[k] else { continue };
         let p = nodos[k];
-        let [mx, my] = hacia_dentro([p.x + c[0], p.y + c[1], p.x + c[2], p.y + c[3]], v);
+        // del hueco, solo lo que el choque metió: lo que ya estaba sale poco a poco (`retirar`)
+        let h = marco.bordes.hueco.filter(|_| !marco.en_hueco[k]);
+        let burbujas = if h.is_some() {
+            cajas_de_pieza(nodos, cajas, pieza, pieza[k])
+        } else {
+            Vec::new()
+        };
+        let [mx, my] = afuera(
+            [p.x + c[0], p.y + c[1], p.x + c[2], p.y + c[3]],
+            &burbujas,
+            v,
+            h,
+            |_| false,
+        );
         let (x, y) = (p.x + mx, p.y + my);
         if mx.abs() <= HOLGURA_BORDE && my.abs() <= HOLGURA_BORDE {
             (nodos[k].x, nodos[k].y) = (x, y);
@@ -843,6 +1013,65 @@ mod tests {
         let x = nodos[0].x;
         choque.separar(&e, &mut nodos, 0, &[], 1.0 / 60.0);
         assert_eq!(nodos[0].x, x);
+    }
+
+    /// Si `c` entra en el hueco `h`, más que los redondeos.
+    fn entra(c: [f32; 4], h: [f32; 4]) -> bool {
+        let m = 1e-2;
+        c[0] < h[2] - m && c[2] > h[0] + m && c[1] < h[3] - m && c[3] > h[1] + m
+    }
+
+    /// Una muesca arriba a la derecha de la vista (como la de una ventana): lo que queda en ella sale,
+    /// poco a poco, por el lado más corto, sin salir de la vista; y ahí se queda.
+    #[test]
+    fn lo_que_queda_en_el_hueco_sale_de_el() {
+        let e = Escena {
+            hueco: [60.0, -150.0, 200.0, -40.0],
+            ..con_vista(2)
+        };
+        let (v, h) = (vista(&e).expect("hay vista"), e.hueco);
+        // uno dentro, más cerca del borde de abajo del hueco; otro, más cerca del de la izquierda
+        let mut nodos = [nodo(150.0, -60.0, 3), nodo(75.0, -120.0, 2)];
+        assert!(entra(burbuja(&nodos[0]), h) && entra(burbuja(&nodos[1]), h));
+        let mut choque = ChoqueRacimos::default();
+        for _ in 0..120 {
+            choque.separar(&e, &mut nodos, 0, &[0, 1], 1.0 / 60.0);
+        }
+        for p in &nodos {
+            assert!(!entra(burbuja(p), h), "{:?} en el hueco {h:?}", burbuja(p));
+            assert!(cabe(burbuja(p), v), "{:?} en {v:?}", burbuja(p));
+        }
+        assert!(
+            nodos[0].y > -60.0 && (nodos[0].x - 150.0).abs() < 1e-3,
+            "hacia abajo: {:?}",
+            nodos[0]
+        );
+        assert!(
+            nodos[1].x < 75.0 && (nodos[1].y + 120.0).abs() < 1e-3,
+            "hacia la izquierda: {:?}",
+            nodos[1]
+        );
+        let antes = nodos;
+        choque.separar(&e, &mut nodos, 0, &[0, 1], 1.0 / 60.0);
+        assert_eq!(nodos, antes, "y ahí se quedan");
+    }
+
+    /// Si la muesca crece hasta lo que había al lado, lo aparta; si no lo toca, nada se mueve.
+    #[test]
+    fn la_muesca_que_crece_aparta_lo_que_toca() {
+        let mut e = Escena {
+            hueco: [100.0, -150.0, 200.0, -40.0],
+            ..con_vista(1)
+        };
+        let mut nodos = [nodo(40.0, -100.0, 3)];
+        let mut choque = ChoqueRacimos::default();
+        choque.separar(&e, &mut nodos, 0, &[], 1.0 / 60.0);
+        assert_eq!(nodos[0].x, 40.0, "no lo toca: quieto");
+        e.hueco[0] = 30.0;
+        for _ in 0..120 {
+            choque.separar(&e, &mut nodos, 0, &[], 1.0 / 60.0);
+        }
+        assert!(!entra(burbuja(&nodos[0]), e.hueco), "{:?}", burbuja(&nodos[0]));
     }
 
     /// Mientras se arrastra, contra el borde se queda, con la burbuja asomando.

@@ -74,3 +74,16 @@
   `agujero` (tecla `1`) y `colmena` (tecla `2`); `nodos` y `pestanas` ya no existen. Las variables del visor pierden
   el `NODOS`: `SHD_VOLCAR` y `SHD_GUION`, y los volcados de la colmena se llaman `fotograma-<n>.ppm`.
   `SHD_NODOS_FPS` y `SHD_NODOS_MALLA` ya no existen. El agujero y la colmena, idénticos byte a byte.
+- La colmena con una muesca en la vista (`Escena::hueco`, en mundo: la de una ventana, donde va otra cosa). Es un
+  borde más para los racimos: ninguna burbuja entra en ella, contada cada una por sí misma (una pieza en L alrededor
+  de su esquina no se mueve; una grande sale lo justo). Lo que queda dentro, también si la muesca crece hasta lo que
+  tenía al lado, sale poco a poco por su lado más corto, empujando lo que puede apartarse; si allí hay algo que no
+  puede (un racimo en un pasillo contra el borde), por el siguiente. Un choque no lo saca de golpe a través de su
+  vecino. El arrastrado se desliza por su borde, sin entrar con sus celdas. Ningún canal la cruza: cada enlace va por
+  su camino de siempre si no la cruza; si la cruza, por otras piezas sin cruzarla, o si no, rodeándola por su
+  esquina, a un tubo y su separación de ella, con un punto de paso del grosor del tubo. Cuando la muesca no estorba,
+  los canales son los de siempre. Los nodos sin celdas no chocan, tampoco con ella. La muesca va en una esquina de la
+  vista. Límites conocidos, raros: en colmenas muy densas (de 15 racimos arriba) lo que sale puede ir y venir entre
+  dos lados, o quedarse dentro si ningún lado recto lo deja salir; y con el cbuffer del líquido lleno, un canal que
+  tendría que rodearla va recto. En el visor, `SHD_MUESCA=<a>x<b>`. Sin muesca, todo idéntico: el golden y las
+  imágenes, byte a byte.

@@ -15,7 +15,8 @@
 // cada racimo en su sitio, para repetir una escena, y SHD_SIN_REJILLA recorre en el líquido la
 // lista entera en cada píxel, para descartar la rejilla; SHD_GUION mueve los racimos solos,
 // SHD_GUION=choque lleva uno contra otro y SHD_GUION=borde lleva el primer
-// racimo contra el borde derecho, lo tiene ahí y lo suelta.
+// racimo contra el borde derecho, lo tiene ahí y lo suelta. SHD_MUESCA=<a>x<b> quita a la vista una
+// muesca de a × b px arriba a la derecha (la de una ventana): ni los racimos ni los canales entran.
 //
 // El banco, en la colmena : con SHD_BANCO_GPU, lo que tarda en la GPU cada pasada y cada tramo
 // de dentro (banco_visor.h).
@@ -470,6 +471,8 @@ public:
 
 	explicit EscenaColmena(const shd :: Gpu & gpu) : gpu_(gpu) , celdas_(celdas_de_entorno()) , racimos_(static_cast<std :: uint32_t>(celdas_.size())) {
 
+		tam_de("SHD_MUESCA" , muesca_ancho_ , muesca_alto_) ;
+
 		auto los_racimos = std :: make_unique<shd :: colmena :: PasadaRacimos>() ;
 
 		// el líquido envuelve cada racimo en su burbuja, con sus celdas : las lee del cbuffer de los
@@ -526,6 +529,18 @@ public:
 		escena_.ancho = ancho ;
 
 		escena_.alto = alto ;
+
+		// con SHD_MUESCA, su hueco : arriba a la derecha, en mundo
+
+		if (muesca_ancho_ && muesca_alto_) {
+
+			const float x1 = static_cast<float>(ancho) * 0.5f / escena_.escala ;
+
+			const float y0 = -static_cast<float>(alto) * 0.5f / escena_.escala ;
+
+			escena_.hueco = { x1 - static_cast<float>(muesca_ancho_) / escena_.escala , y0 , x1 , y0 + static_cast<float>(muesca_alto_) / escena_.escala } ;
+
+		}
 
 		cuenta_++ ;
 
@@ -679,6 +694,11 @@ private:
 	std :: vector<std :: unique_ptr<shd :: colmena :: Pasada>> pasadas_ ;
 
 	std :: vector<shd :: colmena :: Nodo> nodos_ ;
+
+	// SHD_MUESCA=<a>x<b> : una muesca de a × b px arriba a la derecha que no se ve (la de una ventana) :
+	// ni los racimos ni los canales entran en ella
+
+	std :: uint32_t muesca_ancho_ = 0 , muesca_alto_ = 0 ;
 
 	std :: vector<std :: uint32_t> aristas_ ;
 

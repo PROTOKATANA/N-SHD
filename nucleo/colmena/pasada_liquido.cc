@@ -208,8 +208,8 @@ float4 main(in Entrada i) : SV_TARGET {
   // las piezas del píxel : su número, su burbuja y su color. Las que no quepan, sueltas en dn
   float pieza_d[PIEZAS] = { 1e9, 1e9, 1e9, 1e9 };
   float3 pieza_c[PIEZAS] = { float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0) };
-	// Centinela de hueco libre : las piezas son números de racimo o 16 000 000 + junta
-	// (motor/src/colmena/liquido/red.rs:389), muy por debajo de 2^32, así que uint(nodos[e].w)
+	// Centinela de hueco libre : las piezas son números de racimo, 15 000 000 + punto de paso o
+	// 16 000 000 + junta (motor/src/colmena/liquido/red.rs, PIEZA_PASO y PIEZA_JUNTA), muy por debajo de 2^32, así que uint(nodos[e].w)
 	// nunca satura ni coincide con 0xFFFFFFFFu.
 	uint pieza_n[PIEZAS] = { 0xFFFFFFFFu , 0xFFFFFFFFu , 0xFFFFFFFFu , 0xFFFFFFFFu } ;
   uint piezas = 0u;
