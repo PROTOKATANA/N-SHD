@@ -69,3 +69,8 @@
   racimos: el fotograma más lento del arranque, de 66–83 a 15 ms (p99 de 55 a 14 ms); quietos, de 7 ms a 0,1 µs por
   fotograma, también con el `dt` de un reloj. El golden de la colmena pasa a 18 escenarios, con el arranque y el
   reposo interrumpido por cada entrada. Las imágenes del visor, idénticas byte a byte.
+- Quitados los nodos (`shd::nodos`, `nucleo/nodos`): la gota, el líquido de los enlaces, su choque y la física de las
+  pestañas, con lo que solo usaban ellos (`nucleo/comun/bloque_hlsl.h` y `CopiaCpu`). El visor deja dos escenas,
+  `agujero` (tecla `1`) y `colmena` (tecla `2`); `nodos` y `pestanas` ya no existen. Las variables del visor pierden
+  el `NODOS`: `SHD_VOLCAR` y `SHD_GUION`, y los volcados de la colmena se llaman `fotograma-<n>.ppm`.
+  `SHD_NODOS_FPS` y `SHD_NODOS_MALLA` ya no existen. El agujero y la colmena, idénticos byte a byte.

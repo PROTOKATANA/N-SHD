@@ -14,7 +14,6 @@ endif()
 
 add_library(shd_nucleo STATIC
   "comun/computo.cc"
-  "comun/copia_cpu.cc"
   "comun/pipeline_comun.cc"
   "comun/reloj.cc"
   "agujero/agujero.cc"
@@ -29,29 +28,19 @@ add_library(shd_nucleo STATIC
   "agujero/tono_gpu.cc"
   "colmena/pasada_liquido.cc"
   "colmena/pasada_racimos.cc"
-  "nodos/gota_campo.cc"
-  "nodos/gota_canales.cc"
-  "nodos/gota_comun.cc"
-  "nodos/gota_particulas.cc"
-  "nodos/gota_pintura.cc"
-  "nodos/gota_sueltos.cc"
-  "nodos/pasada_gota.cc"
-  "nodos/pasada_liquido.cc"
   "${SHD_CXX}/agujero/puente.rs.cc"
   "${SHD_CXX}/colmena/puente.rs.cc"
-  "${SHD_CXX}/nodos/puente.rs.cc"
   "${SHD_CXX}/src/cxx.cc"
 )
 target_compile_features(shd_nucleo PUBLIC cxx_std_17)
 target_compile_options(shd_nucleo PRIVATE -Wall -Wextra -Wpedantic "$<$<NOT:$<CONFIG:Debug>>:-O3>")
 target_compile_definitions(shd_nucleo PRIVATE "$<$<NOT:$<CONFIG:Debug>>:NDEBUG>")
 # el código generado no es nuestro: sus avisos no deben parar la compilación
-set_source_files_properties("${SHD_CXX}/agujero/puente.rs.cc" "${SHD_CXX}/colmena/puente.rs.cc" "${SHD_CXX}/nodos/puente.rs.cc" "${SHD_CXX}/src/cxx.cc"
+set_source_files_properties("${SHD_CXX}/agujero/puente.rs.cc" "${SHD_CXX}/colmena/puente.rs.cc" "${SHD_CXX}/src/cxx.cc"
   PROPERTIES GENERATED TRUE COMPILE_OPTIONS "-w")
 target_include_directories(shd_nucleo PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/comun"
-  "${CMAKE_CURRENT_SOURCE_DIR}/agujero"
-  "${CMAKE_CURRENT_SOURCE_DIR}/nodos")
+  "${CMAKE_CURRENT_SOURCE_DIR}/agujero")
 target_include_directories(shd_nucleo SYSTEM PUBLIC "${SHD_CXX}")
 target_link_libraries(shd_nucleo PUBLIC Diligent-GraphicsEngineInterface Diligent-Common)

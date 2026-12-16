@@ -3,7 +3,7 @@
 Galería de shaders sobre la GPU, sin depender de ninguna interfaz. Entra un dispositivo Vulkan de
 DiligentCore y salen píxeles en el objetivo que tenga fijado el contexto.
 
-**Estado:** dos familias, el agujero negro y los nodos, probadas en Linux con Vulkan. `visor/` las
+**Estado:** dos familias, el agujero negro y la colmena, probadas en Linux con Vulkan. `visor/` las
 enseña en una ventana propia, y el primer integrador real es xozen (CORTEX).
 
 N-SHD es una biblioteca: no sabe nada de Flutter, de Dart ni de `rinf`. No crea el dispositivo ni conoce
@@ -24,37 +24,17 @@ Entre `motor` y `nucleo`, `cxx`: las estructuras y las firmas se declaran una ve
 y el polvo del cielo, y los compone con su tono. La cámara orbita con inercia y el doble clic agita el
 disco. Cómo funciona, en `nucleo/agujero/README.md`.
 
-**`nodos`:** dos pasadas para dibujar un grafo.
+**`colmena`:** racimos de hexágonos, cada uno envuelto en su burbuja y unidos por canales de líquido. Es la
+colmena de pestañas de xozen (CORTEX).
 
-- `PasadaLiquido`: los enlaces como un líquido. Es un campo de distancia evaluado en un quad, con una
-  rejilla de culling de celdas tan pequeñas como quepan. Admite 256 nodos y 512 enlaces, porque es para un menú.
-- `PasadaGota`: el vórtice, un nodo que es un remolino de líquido, sin pared; al pulsarlo, se agita. Son 4.096 partículas que resuelven
-  Navier-Stokes (Position Based Fluids): se estira, choca con otros nodos y con los bordes de la vista, y se
-  recompone. El líquido vive en el marco de su nodo: arrastrarlo no lo separa del enlace, y solo se mece el borde. El
-  color lo lleva el propio líquido: un golpe o un clic lo mezclan, y se asienta poco a poco. Un nodo que se acerca la
-  atrae y la gota lo envuelve, sin cubrir su círculo. Sus canales son solo sus enlaces: los llena un segundo fluido, en
-  una rejilla, con la forma elástica del líquido de los enlaces, y entra por cada uno hasta donde el canal lo deja. Lo
-  ajeno que pasa cerca o por debajo no entra. Cada canal se funde con la gota como el líquido de los enlaces con sus
-  nodos, y sale con el color de su borde, para que se vean como un mismo líquido. Solo se pinta el líquido.
-  La gota va envuelta: `PasadaLiquido` le pinta alrededor un anillo que sigue su forma, en los bordes, en las esquinas
-  y cuando un nodo la atraviesa, porque lee de la gota lo lejos que queda (`DistanciaGota`). Los bordes salen de
-  `Escena`: sin `ancho` y `alto`, no hay, y la gota choca con ellos a lo que asoma el anillo.
-  Va en piezas (partículas, campo, canales y pintura; `nucleo/nodos/gota_*`), y con `AGUJERO_RELOJ` se repite bit a
-  bit. Cómo se midió y qué se cambió, en `nucleo/nodos/RAYO-LEGO.md`.
+- `PasadaRacimos`: las celdas de cada racimo, con la punta arriba y las esquinas redondeadas, del color de su nodo.
+- `PasadaLiquido`: las burbujas y los canales como un líquido. Es un campo de distancia evaluado en un quad, con una
+  rejilla de culling. La burbuja de cada racimo son sus celdas, crecidas lo que asoma su anillo: las lee del cbuffer
+  de `PasadaRacimos`.
 
-Los nodos no se tocan: `separar_nodos` (`shd::nodos::choque`, también desde C++) aparta cada par que queda más cerca
-que la suma de sus radios por `SEPARACION` (1,5), con las gotas de los dos apenas rozándose. El arrastrado no se mueve, y
-un nodo que estaba en la vista no sale de ella por un choque. El vórtice no choca: los nodos atraviesan la gota y la
-deforman. Quien integra lo llama en cada fotograma, después de mover los nodos y antes de preparar las pasadas.
-
-**La física de las pestañas** (`shd::nodos::fisica`): la de fuerzas del grafo de CORTEX, copiada tal cual de su rama
-de las pestañas. Es la de d3-force (Barnes-Hut, muelles, centro y un calor que se enfría) con una atracción de cada nodo
-al centro de su grupo, y fuerzas que se ajustan al número de nodos (`fuerzas_para`). Sale asentada de un tirón
-(`colocacion::colocar`, o donde se guardó cada nodo). Al arrastrar un nodo (`ordenes::llevar`) se queda clavado donde
-se suelta y los demás apenas se mueven; `liberar` lo devuelve a la física. Ningún nodo sale de los bordes que se le
-dan (`Limites`), y no se tocan, con su propio choque. Lo de la aplicación se queda en ella: el hilo que la hace correr
-y dónde se guarda la disposición. Desde C++, `FisicaGrafo` da un paso cada vez que se le pide (`visor/visor.cc`,
-`mover_pestanas`). Da lo mismo que en CORTEX, bit a bit.
+La física es de `motor` (`shd::colmena`, también desde C++): `UnionRacimos` atrae los racimos y los encaja como
+piezas, y `ChoqueRacimos` impide que se superpongan. La escena la pone quien integra: cualquier lista de nodos y
+enlaces.
 
 ## Integrar N-SHD
 
@@ -87,17 +67,17 @@ agujero.avanzar(ancho , alto , error) ;     // con el turno de la GPU
 agujero.pintar(ancho , alto) ;
 ```
 
-Las pasadas de los nodos, en este orden: el líquido de los enlaces lee de la gota, y la gota se pinta encima.
+Las pasadas de la colmena, en este orden: el líquido lee el cbuffer de los racimos, y los racimos se pintan encima.
 
 ```cpp
-auto gota = std :: make_unique<shd :: nodos :: PasadaGota>(shd :: reloj_monotono()) ;
-pasadas.push_back(std :: make_unique<shd :: nodos :: PasadaLiquido>(* gota)) ;   // la gota vive lo que la lista
-pasadas.push_back(std :: move(gota)) ;
+auto racimos = std :: make_unique<shd :: colmena :: PasadaRacimos>() ;
+pasadas.push_back(std :: make_unique<shd :: colmena :: PasadaLiquido>(* racimos)) ;   // los racimos viven lo que la lista
+pasadas.push_back(std :: move(racimos)) ;
 ```
 
-Un fotograma de los nodos: rellena `shd :: nodos :: Fotograma` y llama a cada `Pasada` en orden con
-`preparar`, `subir` y, con el objetivo fijado, `dibujar` (`nucleo/nodos/pasada.h`). El cbuffer de la cámara
-es tuyo: `camara_de` te lo da y lo subes tú.
+Un fotograma de la colmena: mueve los nodos con `UnionRacimos :: unir` y `ChoqueRacimos :: separar`, rellena
+`shd :: colmena :: Fotograma` y llama a cada `Pasada` en orden con `preparar`, `subir` y, con el objetivo fijado,
+`dibujar` (`nucleo/colmena/pasada.h`). El cbuffer de la cámara es tuyo: `camara_de` te lo da y lo subes tú.
 
 Lo que un integrador no debe olvidar:
 
@@ -111,17 +91,15 @@ Lo que un integrador no debe olvidar:
 ```bash
 cmake -S . -B build -DDILIGENT_CORE_SOURCE_DIR=<checkout de DiligentCore v2.5.6>
 cmake --build build --target shd_visor
-build/visor/shd_visor agujero     # o nodos, o pestanas
+build/visor/shd_visor agujero     # o colmena
 ```
 
 Sin `DILIGENT_CORE_SOURCE_DIR`, CMake descarga DiligentCore fijado al commit. La ventana es XCB, y funciona
 bajo XWayland.
 
-Teclas: `1` el agujero, `2` los nodos, `3` las pestañas, `q` o `Esc` para salir. En el agujero, el botón izquierdo
-orbita, el derecho rueda y el doble clic agita. En los nodos, arrastrar mueve cualquier nodo, también el vórtice,
-contra otro o contra los bordes, y un clic en el vórtice lo agita. En las pestañas, las 40 de la demostración de CORTEX
-con su física: arrastrar un nodo lo deja clavado donde se suelta, y el clic derecho lo devuelve a la física. Con
-`SHD_NODOS_GUION`, uno se lleva a una esquina, se suelta y luego se libera.
+Teclas: `1` el agujero, `2` la colmena, `q` o `Esc` para salir. En el agujero, el botón izquierdo orbita, el derecho
+rueda y el doble clic agita. En la colmena, arrastrar mueve cualquier racimo. `SHD_COLMENA_CELDAS=5,3,10` elige las
+celdas de cada racimo.
 
 ## Comprobaciones
 
@@ -140,14 +118,16 @@ AGUJERO_RELOJ=1 AGUJERO_VOLCAR=<carpeta> AGUJERO_VOLCAR_TIEMPOS=2.5,8,20 SHD_TAM
 Con volcados el visor no presenta en la ventana: presentando, el polvo deja de ser repetible a partir de
 unos 10 s, por una causa sin identificar.
 
-**Banco de la GPU:** con `SHD_BANCO_GPU=1`, en la escena de los nodos, lo que tarda cada pasada y cada tramo de dentro,
-con el mínimo, la mediana y el p95 cada 300 fotogramas y al salir. `SHD_NODOS_MALLA=16x16` dibuja una malla de nodos para medir el
-líquido con un grafo grande:
+En la colmena, `SHD_VOLCAR=<f1,f2…>` vuelca esos fotogramas, y `SHD_GUION=choque` o `SHD_GUION=borde` lleva un
+racimo contra otro o contra el borde, sin ratón:
 
 ```bash
-AGUJERO_RELOJ=1 AGUJERO_VOLCAR=<carpeta> SHD_NODOS_VOLCAR=900 SHD_TAM=800x600 SHD_BANCO_GPU=1 \
-  build/visor/shd_visor nodos
+AGUJERO_RELOJ=1 AGUJERO_VOLCAR=<carpeta> SHD_TAM=900x600 SHD_GUION=choque SHD_VOLCAR=60,240 \
+  build/visor/shd_visor colmena
 ```
+
+**Banco de la GPU:** con `SHD_BANCO_GPU=1`, en la escena de la colmena, lo que tarda cada pasada y cada tramo de
+dentro, con el mínimo, la mediana y el p95 cada 300 fotogramas y al salir.
 
 ## Licencias
 
