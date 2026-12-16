@@ -62,3 +62,10 @@
   distancia. Con 128 racimos: el p99 de la unión con piezas grandes que se atraen, de 2,2 a 1,0 ms; el choque
   arrastrando contra otros, de 5,7 a 2,7 ms (p50); el líquido, un 26 % menos. El golden de la colmena pasa a 16
   escenarios. Las imágenes del visor, idénticas byte a byte.
+- La unión de la colmena sin el tirón del arranque y sin trabajo en reposo, sin cambiar un bit: en `ranuras`, rejillas
+  de los pares (solo si la caja es razonable para los pares que hay) y cada sitio probado una vez; los racimos ajenos,
+  acotados antes de probarlos. Y si la entrada de `unir` es la misma, bit a bit, que la de una llamada que no movió nada
+  ni cambió el estado, devuelve lo mismo sin recalcular (el `dt` no cuenta: solo escala lo que ya se mueve). Con 128
+  racimos: el fotograma más lento del arranque, de 66–83 a 15 ms (p99 de 55 a 14 ms); quietos, de 7 ms a 0,1 µs por
+  fotograma, también con el `dt` de un reloj. El golden de la colmena pasa a 18 escenarios, con el arranque y el
+  reposo interrumpido por cada entrada. Las imágenes del visor, idénticas byte a byte.

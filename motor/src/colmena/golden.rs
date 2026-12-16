@@ -3,8 +3,9 @@
 //! y después `rellenar_liquido` (en la cámara) y `EstadoRacimos::rellenar`, con vista y `dt` 1/60
 //! (el primer fotograma, 0, como en el visor). Cada fotograma se pliega en un FNV-1a de 64 bits
 //! sobre `to_bits()` de cada f32 y los enteros. Las constantes de los diez primeros escenarios
-//! salen de la base f241346 y las de los demás, de la base 6ea4cc1; las dos bases dan los mismos
-//! bits: si un cambio mueve un solo bit, la constante deja de coincidir y la prueba falla.
+//! salen de la base f241346, las de los siguientes de la base 6ea4cc1 y las de los dos últimos
+//! (el arranque de 128 y el reposo con sus interrupciones) de la base 1e051e9; las bases dan los
+//! mismos bits: si un cambio mueve un solo bit, la constante deja de coincidir y la prueba falla.
 
 use super::camara::camara_de;
 use super::choque::{ChoqueRacimos, choque_racimos};
@@ -42,6 +43,8 @@ struct Sim {
     estado: Box<EstadoRacimos>,
     hash: u64,
     fotograma: u32,
+    /// `dt` forzado para los fotogramas que lo pidan; None, el de siempre (0 y luego 1/60).
+    dt_forzado: Option<f32>,
 }
 
 impl Sim {
@@ -70,6 +73,7 @@ impl Sim {
             estado: estado_racimos(),
             hash: FNV_INICIO,
             fotograma: 0,
+            dt_forzado: None,
         }
     }
 
@@ -90,7 +94,9 @@ impl Sim {
             self.nodos[k].x = d[0].clamp(-dentro_x, dentro_x);
             self.nodos[k].y = d[1].clamp(-dentro_y, dentro_y);
         }
-        let dt = if self.fotograma == 0 { 0.0 } else { 1.0 / 60.0 };
+        let dt = self
+            .dt_forzado
+            .unwrap_or(if self.fotograma == 0 { 0.0 } else { 1.0 / 60.0 });
         let codigo = arrastrado.map_or(0, |k| k as u32 + 1);
         let movio = self.union.unir(&self.escena, &mut self.nodos, codigo, mayus, dt);
         let piezas = self.union.piezas(self.nodos.len() as u32);
@@ -530,4 +536,132 @@ fn golden_pegado_con_mayus() {
         sim.paso(None, None, false);
     }
     assert_eq!(sim.hash, 8025857150800167297, "golden pegado con mayus");
+}
+
+/// 128 racimos desde el arranque, sin tocar nada, hasta pasado el pico de la atracción: el
+/// escenario de 128 de arriba solo corre 24 fotogramas con un arrastre y no llega a donde las
+/// piezas grandes se atraen.
+#[test]
+fn golden_128_arranque() {
+    let patron = [1u32, 3, 5, 2, 4];
+    let celdas: Vec<u32> = (0..128).map(|i| patron[i % patron.len()]).collect();
+    let mut sim = Sim::nueva(colocados(&celdas, 1920, 1080), 1920, 1080);
+    for _ in 0..240 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 12680240472695471305, "golden 128 arranque");
+}
+
+/// 128 racimos ya asentados y quietos, y después, cada uno por separado, un cambio de cada
+/// entrada de la que depende `unir`, con fotogramas quietos tras cada cambio: un nodo movido un
+/// ulp, las celdas de uno, el número de nodos, el factor de radio, la vista, empezar un arrastre,
+/// soltarlo, arrastrar con Mayús y pasar a arrastrar sin Mayús, y el `dt`.
+#[test]
+fn golden_reposo_e_interrupciones_128() {
+    let patron = [1u32, 3, 5, 2, 4];
+    let celdas: Vec<u32> = (0..128).map(|i| patron[i % patron.len()]).collect();
+    let mut sim = Sim::nueva(colocados(&celdas, 1920, 1080), 1920, 1080);
+    // el arranque y el asentamiento: al final la escena está quieta
+    for _ in 0..270 {
+        sim.paso(None, None, false);
+    }
+    // un nodo movido un ulp
+    sim.nodos[5].x = f32::from_bits(sim.nodos[5].x.to_bits().wrapping_add(1));
+    for _ in 0..30 {
+        sim.paso(None, None, false);
+    }
+    // las celdas de un nodo (su radio no lo lee `unir`: se queda como está)
+    sim.nodos[7].celdas = 0;
+    for _ in 0..30 {
+        sim.paso(None, None, false);
+    }
+    // el número de nodos, y de vuelta (con tiempo a que la escena se asiente otra vez)
+    sim.escena.cuenta_nodos = 127;
+    for _ in 0..30 {
+        sim.paso(None, None, false);
+    }
+    sim.escena.cuenta_nodos = 128;
+    for _ in 0..60 {
+        sim.paso(None, None, false);
+    }
+    // el factor de radio, y de vuelta
+    sim.fijar_factor(2.0);
+    for _ in 0..30 {
+        sim.paso(None, None, false);
+    }
+    sim.fijar_factor(1.0);
+    for _ in 0..60 {
+        sim.paso(None, None, false);
+    }
+    // la vista, y de vuelta
+    sim.escena.centro_x += 37.0;
+    for _ in 0..30 {
+        sim.paso(None, None, false);
+    }
+    sim.escena.centro_x -= 37.0;
+    for _ in 0..30 {
+        sim.paso(None, None, false);
+    }
+    // empezar un arrastre sin Mayús con uno que está en una pieza (al empezar sale de ella),
+    // tenido en el sitio, y soltarlo
+    let piezas0 = sim.union.piezas(128);
+    let k = (0..128)
+        .find(|&k| piezas0[k] != k as u32)
+        .expect("hay una pieza con más de un racimo");
+    let en_k = [sim.nodos[k].x, sim.nodos[k].y];
+    for _ in 0..30 {
+        sim.paso(Some(k), Some(en_k), false);
+    }
+    for _ in 0..60 {
+        sim.paso(None, None, false);
+    }
+    // arrastrar con Mayús a otro que está en una pieza, pasar a sin Mayús y soltar; y ya
+    // soltado, otra vez con Mayús moviendo la vista mientras tanto
+    let piezas1 = sim.union.piezas(128);
+    let k2 = (0..128)
+        .find(|&j| piezas1[j] != j as u32 && j != k)
+        .unwrap_or_else(|| (0..128).find(|&j| piezas1[j] != j as u32).expect("hay una pieza"));
+    let en_k2 = [sim.nodos[k2].x, sim.nodos[k2].y];
+    for _ in 0..30 {
+        sim.paso(Some(k2), Some(en_k2), true);
+    }
+    // pasar a arrastrarlo sin Mayús, tenido en el sitio (al pasar sale de su pieza), y soltar
+    for _ in 0..30 {
+        sim.paso(Some(k2), Some(en_k2), false);
+    }
+    for _ in 0..60 {
+        sim.paso(None, None, false);
+    }
+    // arrastrarlo otra vez con Mayús y mover la vista mientras tanto: la pieza entera tiene
+    // que seguir dentro. Con la vista movida no se le pone el ratón encima: se queda donde
+    // la deja dentro de la vista nueva.
+    let en_k3 = [sim.nodos[k2].x, sim.nodos[k2].y];
+    for _ in 0..30 {
+        sim.paso(Some(k2), Some(en_k3), true);
+    }
+    sim.escena.centro_x += 2000.0;
+    for _ in 0..30 {
+        sim.paso(Some(k2), None, true);
+    }
+    sim.escena.centro_x -= 2000.0;
+    for _ in 0..60 {
+        sim.paso(Some(k2), None, true);
+    }
+    for _ in 0..30 {
+        sim.paso(None, None, false);
+    }
+    // el dt: cero y el doble, y de vuelta al de siempre
+    sim.dt_forzado = Some(0.0);
+    for _ in 0..30 {
+        sim.paso(None, None, false);
+    }
+    sim.dt_forzado = Some(1.0 / 30.0);
+    for _ in 0..30 {
+        sim.paso(None, None, false);
+    }
+    sim.dt_forzado = None;
+    for _ in 0..30 {
+        sim.paso(None, None, false);
+    }
+    assert_eq!(sim.hash, 7234517814586355463, "golden reposo");
 }
